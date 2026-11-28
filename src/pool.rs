@@ -15,6 +15,8 @@ pub const DEFAULT_INFLIGHT_CAP: u32 = 24;
 pub enum Decision {
     StickyHit,
     StickyRebind,
+    /// The bound account is full, so this one request went elsewhere; the binding stays.
+    StickyOverflow,
     NewBinding,
     Unsticky,
 }
@@ -33,6 +35,9 @@ pub enum SelectError {
     #[error("no accounts configured for this model")]
     NoAccounts,
 }
+
+/// Sort key for placing a request: (full, weekly renewal ms, in flight). Lower is better.
+type PlacementKey = (bool, i64, u32);
 
 pub struct AccountState {
     pub account: Account,
@@ -217,7 +222,9 @@ impl PoolCore {
     /// is Healthy, serves the model, and has no active cooldown for it (decision `StickyHit`);
     /// (2) on rebinding, a Healthy account of the bound account's backend when one exists,
     /// else any Healthy eligible account; (3) for
-    /// sticky misses, the least-in-flight Healthy eligible account. It MUST NOT ever return an
+    /// sticky misses, the best Healthy eligible account by `placement_order`. A bound account at
+    /// the in-flight cap MUST NOT be returned while another eligible account has room; the
+    /// request then overflows (decision `StickyOverflow`) without changing the binding. It MUST NOT ever return an
     /// account that is Cooling, AuthError, Disabled, or cooling for the requested model.
     /// When no eligible Healthy account exists it
     /// MUST fail with `Saturated { until_ms = earliest eligible account/model cooldown }` or,
@@ -250,12 +257,16 @@ impl PoolCore {
         let backends: HashSet<BackendId> =
             self.eligible_backends(model, surface).into_iter().collect();
 
-        let find_healthy = |core: &Self, backend_filter: Option<BackendId>| -> Option<String> {
-            let mut candidates: Vec<(u32, &String)> = core
+        let find_healthy = |core: &Self,
+                            backend_filter: Option<BackendId>,
+                            skip: Option<&str>|
+         -> Option<String> {
+            let mut candidates: Vec<(PlacementKey, &String)> = core
                 .accounts
                 .iter()
                 .filter(|(id, s)| {
                     !exclude.contains(*id)
+                        && skip != Some(id.as_str())
                         && s.account.healthy()
                         && backends.contains(&s.account.backend)
                         && backend_filter.is_none_or(|b| s.account.backend == b)
@@ -265,7 +276,7 @@ impl PoolCore {
                             .and_then(|models| models.get(model))
                             .is_some_and(|until_ms| *until_ms > now)
                 })
-                .map(|(id, s)| (s.inflight, id))
+                .map(|(id, s)| (core.placement_key(id, s.inflight), id))
                 .collect();
             candidates.sort();
             candidates.into_iter().next().map(|(_, id)| id.clone())
@@ -283,15 +294,35 @@ impl PoolCore {
                                 .model_cooling_until(&bound_id, model)
                                 .is_some_and(|until| until > now)
                         {
-                            return Ok(Selection {
-                                account_id: bound_id.clone(),
-                                backend: state.account.backend,
-                                decision: Decision::StickyHit,
+                            let backend = state.account.backend;
+                            if state.inflight < self.inflight_cap {
+                                return Ok(Selection {
+                                    account_id: bound_id.clone(),
+                                    backend,
+                                    decision: Decision::StickyHit,
+                                });
+                            }
+                            // Full: send this request to another account with room, keep the
+                            // binding so the session returns once the bound account frees up.
+                            let other = find_healthy(self, Some(backend), Some(bound_id.as_str()))
+                                .or_else(|| find_healthy(self, None, Some(bound_id.as_str())))
+                                .filter(|id| self.accounts[id].inflight < self.inflight_cap);
+                            return Ok(match other {
+                                Some(next) => Selection {
+                                    backend: self.accounts[&next].account.backend,
+                                    account_id: next,
+                                    decision: Decision::StickyOverflow,
+                                },
+                                None => Selection {
+                                    account_id: bound_id.clone(),
+                                    backend,
+                                    decision: Decision::StickyHit,
+                                },
                             });
                         }
                     }
                     let preferred = self.accounts.get(&bound_id).map(|s| s.account.backend);
-                    if let Some(next) = find_healthy(self, preferred) {
+                    if let Some(next) = find_healthy(self, preferred, None) {
                         let backend = self.accounts[&next].account.backend;
                         self.bind(key, &next, now);
                         return Ok(Selection {
@@ -306,7 +337,7 @@ impl PoolCore {
             }
         }
 
-        if let Some(next) = find_healthy(self, None) {
+        if let Some(next) = find_healthy(self, None, None) {
             let backend = self.accounts[&next].account.backend;
             let decision = if sticky.is_some() {
                 Decision::NewBinding
@@ -327,6 +358,23 @@ impl PoolCore {
             Some(until_ms) => Err(SelectError::Saturated { until_ms }),
             None => Err(SelectError::NoAccounts),
         }
+    }
+
+    /// @cc [owner:ghuntley,label:pool] placement-order
+    /// Placement MUST order accounts with room (in flight below the cap) before full ones; among
+    /// accounts with room, the earliest known weekly renewal first, unknown renewals last, then
+    /// fewest in flight; among full accounts, fewest in flight. Ties break on account id.
+    fn placement_key(&self, account_id: &str, inflight: u32) -> PlacementKey {
+        let full = inflight >= self.inflight_cap;
+        let renewal = if full {
+            0
+        } else {
+            self.weekly_renewals
+                .get(account_id)
+                .copied()
+                .unwrap_or(i64::MAX)
+        };
+        (full, renewal, inflight)
     }
 
     /// The earliest moment an eligible account can serve the model again.
@@ -603,6 +651,74 @@ mod tests {
         assert_eq!(s.account_id, "b");
         core.release("a");
         core.release("a");
+    }
+
+    #[test]
+    fn soonest_weekly_renewal_wins_among_accounts_with_room() {
+        let mut core = core_with(&[(BackendId::Codex, &["gpt-5.5"], &["a", "b", "c"])]);
+        core.set_weekly_renewal("a", Some(5_000));
+        core.set_weekly_renewal("b", Some(2_000));
+        // "c" has no known renewal and sorts last despite being idle.
+        core.acquire("b");
+        let s = core.select(0, None, "gpt-5.5", Surface::OpenAI).unwrap();
+        assert_eq!(s.account_id, "b");
+    }
+
+    #[test]
+    fn full_accounts_are_skipped_until_all_are_full() {
+        let mut core = core_with(&[(BackendId::Codex, &["gpt-5.5"], &["a", "b"])]);
+        core.set_inflight_cap(2);
+        core.set_weekly_renewal("a", Some(1_000));
+        core.set_weekly_renewal("b", Some(9_000));
+        core.acquire("a");
+        core.acquire("a");
+        let s = core.select(0, None, "gpt-5.5", Surface::OpenAI).unwrap();
+        assert_eq!(s.account_id, "b", "a is full");
+        core.acquire("b");
+        core.acquire("b");
+        core.acquire("b");
+        let s = core.select(0, None, "gpt-5.5", Surface::OpenAI).unwrap();
+        assert_eq!(s.account_id, "a", "all full: fewest in flight");
+    }
+
+    #[test]
+    fn full_sticky_account_overflows_without_losing_its_binding() {
+        let mut core = core_with(&[(BackendId::Codex, &["gpt-5.5"], &["a", "b"])]);
+        core.set_inflight_cap(1);
+        core.set_weekly_renewal("a", Some(1_000));
+        core.set_weekly_renewal("b", Some(9_000));
+        let first = core
+            .select(0, Some("k"), "gpt-5.5", Surface::OpenAI)
+            .unwrap();
+        assert_eq!(first.account_id, "a");
+        core.acquire("a");
+        let spill = core
+            .select(1, Some("k"), "gpt-5.5", Surface::OpenAI)
+            .unwrap();
+        assert_eq!(spill.account_id, "b");
+        assert_eq!(spill.decision, Decision::StickyOverflow);
+        core.release("a");
+        let back = core
+            .select(2, Some("k"), "gpt-5.5", Surface::OpenAI)
+            .unwrap();
+        assert_eq!(back.account_id, "a");
+        assert_eq!(back.decision, Decision::StickyHit);
+    }
+
+    #[test]
+    fn full_sticky_account_is_kept_when_no_other_has_room() {
+        let mut core = core_with(&[(BackendId::Codex, &["gpt-5.5"], &["a", "b"])]);
+        core.set_inflight_cap(1);
+        let first = core
+            .select(0, Some("k"), "gpt-5.5", Surface::OpenAI)
+            .unwrap();
+        core.acquire("a");
+        core.acquire("b");
+        let again = core
+            .select(1, Some("k"), "gpt-5.5", Surface::OpenAI)
+            .unwrap();
+        assert_eq!(again.account_id, first.account_id);
+        assert_eq!(again.decision, Decision::StickyHit);
     }
 
     #[test]

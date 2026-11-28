@@ -1189,3 +1189,46 @@ fn test_refresh_failures_strand_only_rejected_credentials(tc: TestCase) {
         Outcome::AuthFailed
     );
 }
+
+/// Placement never picks a full account while one with room exists, and among accounts with
+/// room it never picks one whose known weekly renewal is later than another's.
+#[hegel::test]
+fn test_placement_prefers_room_then_soonest_renewal(tc: TestCase) {
+    let account_count: usize = tc.draw(gs::integers::<usize>().min_value(1).max_value(6));
+    let cap: u32 = tc.draw(gs::integers::<u32>().min_value(1).max_value(4));
+    let mut built = build(1, account_count);
+    built.core.set_inflight_cap(cap);
+    let mut inflight = HashMap::new();
+    let mut renewals = HashMap::new();
+    for id in &built.accounts {
+        let n: u32 = tc.draw(gs::integers::<u32>().min_value(0).max_value(6));
+        for _ in 0..n {
+            built.core.acquire(id);
+        }
+        inflight.insert(id.clone(), n);
+        let renewal: Option<i64> = tc.draw(gs::optional(
+            gs::integers::<i64>().min_value(1).max_value(1_000_000),
+        ));
+        built.core.set_weekly_renewal(id, renewal);
+        renewals.insert(id.clone(), renewal);
+    }
+    let chosen = built
+        .core
+        .select(0, None, "gpt-5.5", Surface::OpenAI)
+        .unwrap()
+        .account_id;
+    let has_room = |id: &String| inflight[id] < cap;
+    if built.accounts.iter().any(has_room) {
+        assert!(
+            has_room(&chosen),
+            "picked a full account while another had room"
+        );
+        let chosen_renewal = renewals[&chosen].unwrap_or(i64::MAX);
+        for id in built.accounts.iter().filter(|id| has_room(id)) {
+            assert!(renewals[id].unwrap_or(i64::MAX) >= chosen_renewal);
+        }
+    } else {
+        let min = built.accounts.iter().map(|id| inflight[id]).min().unwrap();
+        assert_eq!(inflight[&chosen], min);
+    }
+}

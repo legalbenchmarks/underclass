@@ -27,6 +27,16 @@ pub struct RateLimit {
     pub secondary_window: Option<Window>,
 }
 
+/// When the account's weekly window (604800 s) renews, in epoch ms.
+pub fn weekly_renewal_ms(limit: &RateLimit) -> Option<i64> {
+    [&limit.primary_window, &limit.secondary_window]
+        .into_iter()
+        .flatten()
+        .find(|w| w.limit_window_seconds == Some(604_800))
+        .and_then(|w| w.reset_at)
+        .map(|seconds| seconds.saturating_mul(1000))
+}
+
 #[derive(Clone, Debug, Deserialize)]
 struct UsageResponse {
     account_id: Option<String>,
@@ -284,6 +294,10 @@ impl ResetManager {
         }
         match self.fetch_usage(account, tokens).await {
             Ok(usage) => {
+                pool.lock().unwrap().set_weekly_renewal(
+                    &account.id,
+                    usage.rate_limit.as_ref().and_then(weekly_renewal_ms),
+                );
                 if let Some(limit) = &usage.rate_limit {
                     if limit.allowed == Some(true) {
                         store.clear_reset_attempt(&account.id);

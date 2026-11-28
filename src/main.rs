@@ -188,7 +188,8 @@ async fn async_serve(bind_override: Option<String>) -> Result<(), Box<dyn std::e
         .collect();
     let backends = Arc::new(backends);
 
-    let core = pool::PoolCore::new(&store, surfaces);
+    let mut core = pool::PoolCore::new(&store, surfaces);
+    core.set_inflight_cap(cfg.inflight_cap);
     let pool = Arc::new(Mutex::new(core));
 
     let state = Arc::new(proxy::AppState {
@@ -572,6 +573,7 @@ async fn poll_claude_usage(state: &Arc<proxy::AppState>) {
             .unwrap()
             .insert(account.id.clone(), claude::usage_view(&snapshot));
         let mut core = state.pool.lock().unwrap();
+        core.set_weekly_renewal(&account.id, snapshot.seven_day.resets_at_ms);
         let Some(mut current) = core.account(&account.id).cloned() else {
             continue;
         };
