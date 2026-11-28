@@ -262,6 +262,16 @@ pub struct UsageWindow {
     pub resets_at_ms: Option<i64>,
 }
 
+/// A weekly window that applies to one model only, such as the Fable allowance.
+#[derive(Clone, Debug, Default)]
+pub struct ScopedWindow {
+    /// The model's display name, or its id when no name is given.
+    pub model: String,
+    pub window: UsageWindow,
+    /// Whether the usage API marks this window as the one currently limiting.
+    pub active: bool,
+}
+
 /// The subscription quota of one account, as the account's own usage API reports it.
 #[derive(Clone, Debug, Default)]
 pub struct UsageSnapshot {
@@ -269,6 +279,9 @@ pub struct UsageSnapshot {
     pub five_hour: UsageWindow,
     pub seven_day: UsageWindow,
     pub seven_day_fable: UsageWindow,
+    /// Weekly windows scoped to one model (the `limits` array's `weekly_scoped` entries), for
+    /// display. They do not feed cooling: a model-scoped limit is handled from response headers.
+    pub scoped: Vec<ScopedWindow>,
     /// Banked rate-limit reset credits the account can redeem.
     pub reset_credits: Option<i64>,
     pub observed_at_ms: i64,
@@ -353,12 +366,52 @@ pub fn parse_usage(body: &Value, now_ms: i64) -> UsageSnapshot {
         five_hour: window(body.get("five_hour")),
         seven_day: window(body.get("seven_day")),
         seven_day_fable: window(body.get("seven_day_fable")),
+        scoped: scoped_windows(body),
         reset_credits: body
             .get("rate_limit_reset_credits")
             .and_then(|credits| credits.get("available_count"))
             .and_then(Value::as_i64),
         observed_at_ms: now_ms,
     }
+}
+
+/// @cc [owner:ghuntley,label:pool] claude-usage-scoped-windows
+/// `scoped_windows` MUST read every `weekly_scoped` entry of the usage `limits` array that names a
+/// model, converting its `percent` (0 to 100) into a fraction. Entries without a model MUST be
+/// skipped rather than shown as an unnamed window.
+fn scoped_windows(body: &Value) -> Vec<ScopedWindow> {
+    let Some(limits) = body.get("limits").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    limits
+        .iter()
+        .filter(|limit| limit.get("kind").and_then(Value::as_str) == Some("weekly_scoped"))
+        .filter_map(|limit| {
+            let model = limit.get("scope")?.get("model")?;
+            let name = model
+                .get("display_name")
+                .and_then(Value::as_str)
+                .or_else(|| model.get("id").and_then(Value::as_str))?;
+            Some(ScopedWindow {
+                model: name.to_string(),
+                window: UsageWindow {
+                    utilization: limit
+                        .get("percent")
+                        .and_then(Value::as_f64)
+                        .map(|percent| percent / 100.0),
+                    resets_at_ms: limit
+                        .get("resets_at")
+                        .and_then(Value::as_str)
+                        .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+                        .map(|value| value.timestamp_millis()),
+                },
+                active: limit
+                    .get("is_active")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            })
+        })
+        .collect()
 }
 
 /// Fetches the account's own usage: plan, quota windows, and banked reset credits.
@@ -396,6 +449,12 @@ pub fn usage_view(snapshot: &UsageSnapshot) -> Value {
         "five_hour": window(&snapshot.five_hour),
         "seven_day": window(&snapshot.seven_day),
         "seven_day_fable": window(&snapshot.seven_day_fable),
+        "scoped": snapshot.scoped.iter().map(|scoped| serde_json::json!({
+            "model": scoped.model,
+            "utilization": scoped.window.utilization,
+            "resets_at_ms": scoped.window.resets_at_ms,
+            "active": scoped.active,
+        })).collect::<Vec<_>>(),
         "reset_credits": snapshot.reset_credits,
         "observed_at_ms": snapshot.observed_at_ms,
     })
@@ -944,6 +1003,10 @@ pub struct ProfileOrganization {
     pub organization_type: Option<String>,
     #[serde(default)]
     pub rate_limit_tier: Option<String>,
+    /// The plan's marketing name, such as `Ultra`. Plans are renamed without new organization
+    /// types (Max 20x became Ultra), so this wins over the organization type.
+    #[serde(default)]
+    pub plan_display_name: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -964,6 +1027,19 @@ pub fn plan_for(organization_type: Option<&str>) -> Option<String> {
         _ => return None,
     };
     Some(plan.to_string())
+}
+
+/// @cc [owner:ghuntley,label:pool] claude-plan-display-name
+/// The plan MUST be the profile's lowercased `plan_display_name` when present and non-blank, and
+/// otherwise the organization-type mapping of `plan_for`.
+pub fn plan_from_profile(profile: &ProfileResponse) -> Option<String> {
+    let organization = profile.organization.as_ref();
+    organization
+        .and_then(|o| o.plan_display_name.as_deref())
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_lowercase)
+        .or_else(|| plan_for(organization.and_then(|o| o.organization_type.as_deref())))
 }
 
 /// Fetches the account's identity and plan.
@@ -995,12 +1071,7 @@ pub fn identity_from_profile(profile: &ProfileResponse) -> Identity {
         .unwrap_or_else(|| "claude".to_string());
     Identity {
         label,
-        plan: plan_for(
-            profile
-                .organization
-                .as_ref()
-                .and_then(|o| o.organization_type.as_deref()),
-        ),
+        plan: plan_from_profile(profile),
         account_id: account
             .and_then(|a| a.uuid.clone())
             .or_else(|| profile.organization.as_ref().and_then(|o| o.uuid.clone())),
@@ -1934,6 +2005,48 @@ mod tests {
         assert_eq!(models[0].output, 128_000);
         assert_eq!(models[1].id, "claude-opus-4-5-20251101");
         assert_eq!(models[1].input, 200_000);
+    }
+
+    #[test]
+    fn plan_display_name_wins_over_organization_type() {
+        let profile: ProfileResponse = serde_json::from_value(json!({
+            "organization": {
+                "organization_type": "claude_max",
+                "rate_limit_tier": "default_claude_max_20x",
+                "plan_display_name": "Ultra"
+            }
+        }))
+        .unwrap();
+        assert_eq!(plan_from_profile(&profile).as_deref(), Some("ultra"));
+        let legacy: ProfileResponse = serde_json::from_value(json!({
+            "organization": {"organization_type": "claude_max", "plan_display_name": " "}
+        }))
+        .unwrap();
+        assert_eq!(plan_from_profile(&legacy).as_deref(), Some("max"));
+    }
+
+    #[test]
+    fn scoped_weekly_limits_are_read_for_display() {
+        // Shape observed from /api/oauth/usage on 2026-11-28 (Ultra account, no 5h window).
+        let body = json!({
+            "five_hour": null,
+            "seven_day": {"utilization": 3.0, "resets_at": "2026-12-04T11:59:59.997534+00:00"},
+            "limits": [
+                {"kind": "weekly_all", "group": "weekly", "percent": 3, "resets_at": "2026-12-04T11:59:59.997534+00:00", "scope": null, "is_active": true},
+                {"kind": "weekly_scoped", "group": "weekly", "percent": 40, "resets_at": "2026-12-04T12:00:00+00:00",
+                 "scope": {"model": {"id": "claude-fable-5-2", "display_name": "Fable"}, "surface": null}, "is_active": false},
+                {"kind": "weekly_scoped", "percent": 10, "scope": {"model": null}}
+            ]
+        });
+        let snapshot = parse_usage(&body, 1_000);
+        assert_eq!(snapshot.five_hour.utilization, None);
+        assert_eq!(snapshot.scoped.len(), 1);
+        assert_eq!(snapshot.scoped[0].model, "Fable");
+        assert_eq!(snapshot.scoped[0].window.utilization, Some(0.4));
+        assert!(snapshot.scoped[0].window.resets_at_ms.is_some());
+        // Display only: a scoped window never cools the whole account.
+        assert_eq!(snapshot.exhausted_reset_ms(), None);
+        assert_eq!(usage_view(&snapshot)["scoped"][0]["model"], "Fable");
     }
 
     #[test]

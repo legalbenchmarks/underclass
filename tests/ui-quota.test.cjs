@@ -5,7 +5,12 @@ const vm = require('node:vm');
 
 const html = readFileSync(new URL('../src/ui.html', `file://${__filename}`), 'utf8');
 const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
-const context = vm.createContext({ setInterval() {}, document: { getElementById() { return { addEventListener() {}, showModal() {} }; } } });
+const createElement = () => {
+  const node = {};
+  Object.defineProperty(node, 'textContent', { set(v) { node.innerHTML = String(v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); } });
+  return node;
+};
+const context = vm.createContext({ setInterval() {}, document: { createElement, getElementById() { return { addEventListener() {}, showModal() {} }; } } });
 // Execute the dashboard's actual script, including its startup calls with a minimal DOM.
 context.localStorage = { getItem() { return ''; } };
 context.fetch = async () => ({ status: 200, json: async () => ({}) });
@@ -89,4 +94,31 @@ test('renewals distinguish unknown deadlines and elapsed data without negative c
   assert.equal(context.formatRenewal(now + 86400000, now), 'Renews in 1d 0h');
   assert.equal(context.formatRemaining(codex(null, null), 18000, now), '—');
   assert.match(context.formatRemaining(codex({ limit_window_seconds: 18000, used_percent: 2 }), 18000, now), /98% left.*Renewal unknown/);
+});
+
+test('Accounts sort by backend, then label regardless of case', () => {
+  const rows = [
+    { backend: 'codex', label: 'b@x' }, { backend: 'claude', label: 'Z@x' },
+    { backend: 'claude', label: 'a@x' }, { backend: 'codex', label: 'A@x' },
+  ];
+  rows.sort(context.accountOrder);
+  assert.deepEqual(rows.map(r => `${r.backend}/${r.label}`), ['claude/a@x', 'claude/Z@x', 'codex/A@x', 'codex/b@x']);
+});
+
+test('Plans show their current name with the list price on hover', () => {
+  assert.match(context.formatPlan({ backend: 'claude', plan: 'ultra' }), /title="Ultra: \$200 \/ month[^"]*">Ultra</);
+  assert.match(context.formatPlan({ backend: 'codex', plan: 'promax' }), />Pro \(Max\)</);
+  assert.equal(context.formatPlan({ backend: 'copilot', plan: 'individual' }), 'individual');
+  assert.equal(context.formatPlan({ backend: 'claude' }), '—');
+});
+
+test('Model-scoped weekly windows show model, percent left and renewal; absent stays unknown', () => {
+  const now = Date.UTC(2026, 10, 28, 0, 0);
+  const account = { backend: 'claude', observation: { scoped: [
+    { model: 'Fable', utilization: 0.4, resets_at_ms: now + 3 * 86400000 },
+  ] } };
+  assert.equal(context.formatScoped(account, now), 'Fable: 60% left<br><span class="muted">Renews in 3d 0h</span>');
+  assert.equal(context.formatScoped({ backend: 'codex' }, now), '—');
+  assert.equal(context.formatResets({ backend: 'claude', observation: { reset_credits: null } }), '—');
+  assert.equal(context.formatResets({ backend: 'claude', observation: { reset_credits: 2 } }), '2 available');
 });

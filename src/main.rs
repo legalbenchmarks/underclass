@@ -19,6 +19,9 @@ const STATS_TICK: std::time::Duration = std::time::Duration::from_secs(900);
 /// How often the Claude Code accounts' own usage is polled: plan, quota windows, and banked
 /// reset credits.
 const CLAUDE_USAGE_POLL: std::time::Duration = std::time::Duration::from_secs(120);
+/// How often each Claude Code account's plan is read again from its profile. Plans change rarely
+/// (an upgrade, or a rename such as Max 20x to Ultra), so a slow tick is enough.
+const CLAUDE_PLAN_POLL: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
 
 #[derive(Parser)]
 #[command(
@@ -253,6 +256,15 @@ async fn async_serve(bind_override: Option<String>) -> Result<(), Box<dyn std::e
     refresh_copilot_catalogs_on_boot(&state).await;
     refresh_claude_catalogs_on_boot(&state).await;
     refresh_identities_on_boot(&state).await;
+    {
+        let state = state.clone();
+        tokio::spawn(async move {
+            loop {
+                refresh_claude_plans(&state).await;
+                tokio::time::sleep(CLAUDE_PLAN_POLL).await;
+            }
+        });
+    }
     {
         let state = state.clone();
         tokio::spawn(async move {
@@ -589,6 +601,44 @@ async fn poll_claude_usage(state: &Arc<proxy::AppState>) {
                 &format!("subscription usage reconciled until {until}"),
             );
         }
+    }
+}
+
+/// Reads each Claude Code account's plan from its profile and stores it when it changed.
+///
+/// Writes only the plan column and resyncs the pool from the store, because `access_token` may
+/// have rotated the account's tokens since the list was read.
+async fn refresh_claude_plans(state: &Arc<proxy::AppState>) {
+    let accounts: Vec<models::Account> = state
+        .store
+        .list_accounts()
+        .into_iter()
+        .filter(|a| a.backend == models::BackendId::Claude)
+        .filter(|a| a.status != models::AccountStatus::Disabled)
+        .collect();
+    for account in accounts {
+        let Ok(token) = state.tokens.access_token(&account).await else {
+            continue;
+        };
+        let Ok(profile) = claude::fetch_profile(&state.client, &token).await else {
+            continue;
+        };
+        let Some(plan) = claude::plan_from_profile(&profile) else {
+            continue;
+        };
+        if account.plan.as_deref() == Some(plan.as_str()) {
+            continue;
+        }
+        state.store.update_plan(&account.id, &plan);
+        if let Some(updated) = state.store.get_account(&account.id) {
+            state.pool.lock().unwrap().sync_account(updated);
+        }
+        logging::log_account_state(
+            &account.id,
+            Some(&account.label),
+            "plan_refreshed",
+            &format!("subscription plan is {plan}"),
+        );
     }
 }
 
