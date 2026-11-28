@@ -6,6 +6,9 @@ use std::num::NonZeroUsize;
 
 pub const BINDING_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 pub const DEFAULT_BINDING_CAP: usize = 10_000;
+/// Requests in flight at which an account counts as full: new sessions and sticky sessions spill
+/// to another account. Above the pool's normal per-account load, so it only spreads bursts.
+pub const DEFAULT_INFLIGHT_CAP: u32 = 24;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -45,6 +48,11 @@ pub struct PoolCore {
     /// Per-account, per-model cooldowns: the upstream refused this model on this account while
     /// the account keeps serving its other models.
     model_cooldowns: HashMap<String, HashMap<String, i64>>,
+    /// When each account's weekly quota next renews (epoch ms), as its backend's usage reports
+    /// it. Selection prefers the account that renews soonest; unknown sorts last.
+    weekly_renewals: HashMap<String, i64>,
+    /// Requests in flight at which an account counts as full.
+    inflight_cap: u32,
 }
 
 impl PoolCore {
@@ -58,6 +66,8 @@ impl PoolCore {
             catalog: HashMap::new(),
             surfaces,
             model_cooldowns: HashMap::new(),
+            weekly_renewals: HashMap::new(),
+            inflight_cap: DEFAULT_INFLIGHT_CAP,
         };
         for a in store.list_accounts() {
             core.accounts.insert(
@@ -159,6 +169,24 @@ impl PoolCore {
             }
         }
         readmitted
+    }
+
+    /// Records when the account's weekly quota next renews, or forgets it with `None`. Backends
+    /// call this from their usage polls; it only orders selection and never changes health.
+    pub fn set_weekly_renewal(&mut self, account_id: &str, renews_at_ms: Option<i64>) {
+        match renews_at_ms.filter(|ms| *ms > 0) {
+            Some(ms) => {
+                self.weekly_renewals.insert(account_id.to_string(), ms);
+            }
+            None => {
+                self.weekly_renewals.remove(account_id);
+            }
+        }
+    }
+
+    /// Sets the requests-in-flight count at which an account counts as full (minimum 1).
+    pub fn set_inflight_cap(&mut self, cap: u32) {
+        self.inflight_cap = cap.max(1);
     }
 
     /// @cc [owner:ghuntley,label:pool] model-cooldown-scopes-one-model
