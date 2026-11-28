@@ -91,6 +91,13 @@ pub trait Backend: Send + Sync {
         None
     }
 
+    /// The subscription plan a response body's `usage` object reveals, for backends whose
+    /// upstream reports it there. The proxy stores a changed plan on the account; it makes no
+    /// extra call to learn it.
+    fn plan_from_usage(&self, _usage: &Value) -> Option<String> {
+        None
+    }
+
     fn classify(&self, status: u16, _body: &str, headers: &HeaderMap, now_ms: i64) -> Outcome {
         crate::health::classify(status, headers, self.default_cooldown_ms(), now_ms)
     }

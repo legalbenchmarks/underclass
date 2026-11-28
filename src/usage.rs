@@ -206,6 +206,9 @@ pub struct UsageTap {
     saw_output: bool,
     /// The upstream accepted the request, so it must not be replayed on another account.
     committed: bool,
+    /// The last `usage` object a streamed body carried, for backends that report more than
+    /// token counts there (such as the billing plan).
+    usage: Option<Value>,
 }
 
 impl UsageTap {
@@ -223,6 +226,7 @@ impl UsageTap {
             terminal: None,
             saw_output: false,
             committed: false,
+            usage: None,
         }
     }
 
@@ -305,6 +309,7 @@ impl UsageTap {
             && let Some(counts) = usage_from_json(value, true)
         {
             self.counts = Some(counts);
+            self.usage = value.get("usage").cloned();
         }
         if !self.overflow && self.event_data.trim_ascii() == b"[DONE]" {
             self.set_terminal(StreamOutcome::Completed, None);
@@ -329,6 +334,10 @@ impl UsageTap {
                 .and_then(|response| usage_from_json(response, false))
         {
             self.counts = Some(counts);
+            self.usage = value
+                .get("response")
+                .and_then(|response| response.get("usage"))
+                .cloned();
         }
         // The SSE `event:` name survives even when an oversized data payload was dropped.
         let kind = parsed
@@ -497,6 +506,24 @@ impl UsageTap {
         }
     }
 
+    /// @cc [owner:ghuntley,label:accounting] usage-object-captured
+    /// `usage_object` MUST return the `usage` object of a non-stream body, or the last one a
+    /// streamed chat chunk or `response.completed` event carried; None when the body was
+    /// oversized or carried none.
+    pub fn usage_object(&self) -> Option<Value> {
+        if self.stream {
+            return self.usage.clone();
+        }
+        if self.overflow {
+            return None;
+        }
+        serde_json::from_slice::<Value>(&self.buffer)
+            .ok()?
+            .get("usage")
+            .filter(|u| u.is_object())
+            .cloned()
+    }
+
     pub fn counts(&self) -> Option<TokenCounts> {
         if self.stream {
             match self.dialect {
@@ -527,6 +554,25 @@ impl UsageTap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usage_object_is_captured_from_stream_and_body() {
+        let mut tap = UsageTap::new(true, UsageDialect::Chat);
+        tap.feed(b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n");
+        assert_eq!(tap.usage_object(), None);
+        tap.feed(b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2,\"opencode\":{\"billing_source\":\"go\"}}}\n\ndata: [DONE]\n\n");
+        let usage = tap.usage_object().unwrap();
+        assert_eq!(usage["opencode"]["billing_source"], "go");
+        let mut body = UsageTap::new(false, UsageDialect::Chat);
+        body.feed(br#"{"usage":{"prompt_tokens":1,"completion_tokens":1,"opencode":{"billing_source":"go-plus"}}}"#);
+        assert_eq!(
+            body.usage_object().unwrap()["opencode"]["billing_source"],
+            "go-plus"
+        );
+        let mut none = UsageTap::new(false, UsageDialect::Chat);
+        none.feed(br#"{"choices":[]}"#);
+        assert_eq!(none.usage_object(), None);
+    }
 
     #[test]
     fn responses_stream_across_chunks() {

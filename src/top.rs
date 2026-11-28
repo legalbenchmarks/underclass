@@ -659,6 +659,9 @@ fn quota(account: &MonitorAccount, now_ms: i64) -> String {
     if account.backend == BackendId::Claude {
         return claude_quota(account);
     }
+    if account.backend == BackendId::OpenCode {
+        return window_quota(account, OPENCODE_WINDOWS);
+    }
     let Some(snapshot) = &account.quota else {
         return "waiting…".into();
     };
@@ -692,7 +695,16 @@ fn quota(account: &MonitorAccount, now_ms: i64) -> String {
 }
 
 /// The Claude Code subscription windows, as the account's own usage API last reported them.
+/// The observation keys of the 5-hour and weekly windows of each observed backend.
+const CLAUDE_WINDOWS: [&str; 2] = ["five_hour", "seven_day"];
+const OPENCODE_WINDOWS: [&str; 2] = ["rolling", "weekly"];
+
 fn claude_quota(account: &MonitorAccount) -> String {
+    window_quota(account, CLAUDE_WINDOWS)
+}
+
+/// The percent left of an observed 5-hour and weekly window, from their `utilization` fractions.
+fn window_quota(account: &MonitorAccount, [five, week]: [&str; 2]) -> String {
     let Some(observation) = &account.observation else {
         return "waiting…".into();
     };
@@ -704,10 +716,10 @@ fn claude_quota(account: &MonitorAccount) -> String {
             .map(|utilization| (100.0 - utilization * 100.0).clamp(0.0, 100.0))
     };
     let mut windows = Vec::new();
-    if let Some(left) = window("five_hour") {
+    if let Some(left) = window(five) {
         windows.push(format!("5h {left:.0}%"));
     }
-    if let Some(left) = window("seven_day") {
+    if let Some(left) = window(week) {
         windows.push(format!("7d {left:.0}%"));
     }
     if windows.is_empty() {
@@ -733,10 +745,14 @@ fn credits(account: &MonitorAccount) -> String {
 
 /// The Claude Code windows use the same severity bands as the Codex quota.
 fn claude_quota_color(account: &MonitorAccount) -> Color {
+    window_quota_color(account, CLAUDE_WINDOWS)
+}
+
+fn window_quota_color(account: &MonitorAccount, windows: [&str; 2]) -> Color {
     let Some(observation) = &account.observation else {
         return MUTED;
     };
-    let remaining = ["five_hour", "seven_day"]
+    let remaining = windows
         .into_iter()
         .filter_map(|name| {
             observation
@@ -761,6 +777,9 @@ fn claude_quota_color(account: &MonitorAccount) -> Color {
 fn quota_color(account: &MonitorAccount, now_ms: i64) -> Color {
     if account.backend == BackendId::Claude {
         return claude_quota_color(account);
+    }
+    if account.backend == BackendId::OpenCode {
+        return window_quota_color(account, OPENCODE_WINDOWS);
     }
     if account.backend != BackendId::Codex {
         return MUTED;
@@ -869,6 +888,17 @@ mod tests {
             ..account
         };
         assert_eq!(quota_color(&exhausted, 1_000), RED);
+
+        let opencode = MonitorAccount {
+            backend: BackendId::OpenCode,
+            observation: Some(serde_json::json!({
+                "rolling": {"utilization": 0.1},
+                "weekly": {"utilization": 0.75},
+            })),
+            ..exhausted.clone()
+        };
+        assert_eq!(quota(&opencode, 1_000), "5h 90% · 7d 25%");
+        assert_eq!(quota_color(&opencode, 1_000), YELLOW);
     }
 
     #[test]

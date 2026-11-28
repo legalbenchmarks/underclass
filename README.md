@@ -1,6 +1,6 @@
 # underclass
 
-**A local proxy that pools multiple ChatGPT/Codex, GitHub Copilot, and Claude Code subscriptions behind one endpoint.**
+**A local proxy that pools multiple ChatGPT/Codex, GitHub Copilot, Claude Code, and OpenCode Go subscriptions behind one endpoint.**
 
 ```
                        ┌────────────────────────────────────┐
@@ -49,7 +49,7 @@ never writes them to diagnostics. Open the web UI and paste the value supplied a
 
 1. Open the web UI and paste the configured admin token.
 2. Click **Add account** → pick *ChatGPT / Codex*, *GitHub Copilot*, or *Claude Code (Anthropic)* → follow the flow. The account is labeled automatically with the account's email or username.
-3. Repeat for every subscription you want in the pool.
+3. Repeat for every subscription you want in the pool. OpenCode Go keys are added by API key: see [Adding an OpenCode Go key](#adding-an-opencode-go-key).
 4. Point opencode at the pool:
 
 ```sh
@@ -67,6 +67,27 @@ export CLAUDE_CODE_OAUTH_TOKEN=<the underclass proxy key>
 ```
 
 `CLAUDE_CODE_OAUTH_TOKEN` is what the official client uses when an auth-injecting proxy sits in front of it: the client keeps its Claude Code request shape and sends the proxy key as its bearer token, and underclass replaces that with the pooled subscription credential.
+
+### Adding an OpenCode Go key
+
+OpenCode Go (Go or Go Plus) is an OpenAI-compatible gateway reached with an API key. Add a key in
+the web UI (**Add account** → *OpenCode Go (API key)*, a label and the key), or from a shell
+against the running server:
+
+```sh
+underclass add-key --label "team go plus" --from-env OPENCODE_API_KEY
+# or type or pipe the key on stdin:
+underclass add-key --label "team go plus"
+```
+
+The key is never taken from the command line. underclass checks it against OpenCode's usage API
+before it stores it, refuses a key another account already holds, and fetches the Go model
+catalog, leaving out embedding models, every model another backend already serves, and the
+`gpt-`/`claude-` families, which stay with their own subscriptions. The
+Accounts table shows the rolling 5-hour meter as **5h** and the weekly meter as **1 week**, with
+the monthly meter in the week cell's tooltip. To replace the key of an account (re-login), use the
+account's **Replace key** button (shown when OpenCode rejects the key) or `underclass add-key --replace <label-or-id>`. See
+[ADR 0028](docs/adr/0028-opencode-go-backend.md).
 
 ## How routing works
 
@@ -96,10 +117,11 @@ Optional `~/.config/underclass/config.toml`:
 | `codex_cooldown_secs` | `1800` | cooling window when upstream omits `retry-after` |
 | `copilot_cooldown_secs` | `1800` | same, for Copilot |
 | `claude_cooldown_secs` | `1800` | same, for Claude Code accounts |
+| `opencode_cooldown_secs` | `1800` | same, for OpenCode Go keys (the usage poll then moves it to the meters' reset) |
 | `stats_retention_days` | `730` | how long usage rows, upstream events, and daily stats rollups are kept |
 | `inflight_cap` | `24` | requests in flight at which an account counts as full; new sessions and sticky overflow go to another account (ADR 0027) |
 
-Environment overrides: `UNDERCLASS_BIND`, `UNDERCLASS_PROXY_KEY`, `UNDERCLASS_UI_TOKEN`, `UNDERCLASS_MONITOR_SOCKET` (local socket path), `UNDERCLASS_STATS_RETENTION_DAYS`, `UNDERCLASS_INFLIGHT_CAP`. For testing against a mock upstream: `UNDERCLASS_CODEX_UPSTREAM`, `UNDERCLASS_COPILOT_UPSTREAM`, `UNDERCLASS_CLAUDE_UPSTREAM` (default to the real endpoints).
+Environment overrides: `UNDERCLASS_BIND`, `UNDERCLASS_PROXY_KEY`, `UNDERCLASS_UI_TOKEN`, `UNDERCLASS_MONITOR_SOCKET` (local socket path), `UNDERCLASS_STATS_RETENTION_DAYS`, `UNDERCLASS_INFLIGHT_CAP`. For testing against a mock upstream: `UNDERCLASS_CODEX_UPSTREAM`, `UNDERCLASS_COPILOT_UPSTREAM`, `UNDERCLASS_CLAUDE_UPSTREAM`, `UNDERCLASS_OPENCODE_UPSTREAM`, `UNDERCLASS_OPENCODE_USAGE_URL` (default to the real endpoints).
 
 State (credentials, sticky bindings, model catalog, minted keys) lives in `~/.local/share/underclass/pool.db`. Delete it to start fresh.
 
@@ -110,6 +132,7 @@ underclass serve [--bind ADDR]
 underclass top [--url HTTP_OR_HTTPS_ORIGIN]
 underclass stats [--since 24h|7d|90d|2y] [--bucket minute|hour|day] [--by total|model|account] [--json] [--url ORIGIN]
 underclass stats import-codex [--dir DIR]... [--dry-run] [--url ORIGIN]
+underclass add-key --label NAME [--replace ACCOUNT] [--from-env VAR] [--url ORIGIN]
 underclass connect [--base-url URL] [--api-key KEY] [--model MODEL]
                    [--project] [--no-default-model] [--dry-run] [--remove]
 ```
