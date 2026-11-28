@@ -60,6 +60,8 @@ Implement OpenCode Go as a fourth backend behind the `Backend` trait (`BackendId
 
 ## Consequences
 
+- OpenCode yields shared models (`Backend::yields_shared_models`): when Codex, Copilot or Claude also lists a model, OpenCode is never eligible for it, even if the catalogs come to overlap after a later refresh or a catalog edit. The fetch-time filter stays as a first line.
+
 - OpenCode keys join the flat pool on the OpenAI surface; their models show in `/v1/models` and
   in `underclass connect`.
 - The Anthropic-shaped route (`/anthropic/v1/messages`) is not used. OpenCode's own copies of

@@ -28,5 +28,7 @@ The pool's statistics for 2026-11-14 to 2026-11-28 (about 970,000 requests on 3 
 - In light weeks, quota that is about to renew is spent first; in saturated weeks behaviour is unchanged.
 - Load concentrates on one account up to the cap, so the cap, not even spreading, is what limits bursts. Watch `overloaded` events per account after deployment and tune `inflight_cap`.
 - A single heavy client key no longer pins hundreds of concurrent requests to one account.
+- The cap is soft: selection and the in-flight count take separate locks, so a burst arriving at once can briefly put a few more than `inflight_cap` requests on one account.
+- A renewal at or before the current time (a poll that has not caught up) counts as unknown.
 - Placement depends on polled data (every 2 minutes); stale data only shifts the order, never health.
 - Copilot reports no renewal and sorts after accounts with a known renewal.

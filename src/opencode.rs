@@ -332,6 +332,10 @@ impl Backend for OpenCodeBackend {
         BackendId::OpenCode
     }
 
+    fn yields_shared_models(&self) -> bool {
+        true
+    }
+
     fn surfaces(&self) -> &'static [Surface] {
         &[Surface::OpenAI]
     }

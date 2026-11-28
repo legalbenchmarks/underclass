@@ -58,6 +58,8 @@ pub struct PoolCore {
     weekly_renewals: HashMap<String, i64>,
     /// Requests in flight at which an account counts as full.
     inflight_cap: u32,
+    /// Backends that step aside for a model another eligible backend also serves.
+    yielding: HashSet<BackendId>,
 }
 
 impl PoolCore {
@@ -73,6 +75,7 @@ impl PoolCore {
             model_cooldowns: HashMap::new(),
             weekly_renewals: HashMap::new(),
             inflight_cap: DEFAULT_INFLIGHT_CAP,
+            yielding: HashSet::new(),
         };
         for a in store.list_accounts() {
             core.accounts.insert(
@@ -103,12 +106,23 @@ impl PoolCore {
             .is_some_and(|set| set.contains(model))
     }
 
+    /// Marks the backends that yield shared models (`Backend::yields_shared_models`).
+    pub fn set_yielding_backends(&mut self, backends: impl IntoIterator<Item = BackendId>) {
+        self.yielding = backends.into_iter().collect();
+    }
+
+    /// @cc [owner:ghuntley,label:pool] yielding-backends-step-aside
+    /// A yielding backend MUST NOT be eligible for a model that a non-yielding backend serving
+    /// the same surface also lists; it stays eligible for models only it serves.
     fn eligible_backends(&self, model: &str, surface: Surface) -> Vec<BackendId> {
         let mut out: Vec<BackendId> = BackendId::all()
             .into_iter()
             .filter(|b| self.serves_surface(*b, surface))
             .filter(|b| self.serves(*b, model))
             .collect();
+        if out.iter().any(|b| !self.yielding.contains(b)) {
+            out.retain(|b| !self.yielding.contains(b));
+        }
         if out.is_empty()
             && let Some(fallback) = self.fallback_backend(surface)
         {
@@ -760,6 +774,39 @@ mod tests {
             .select(1_000, None, "gpt-5.5", Surface::OpenAI)
             .unwrap();
         assert_eq!(s.account_id, "b", "a's renewal already passed");
+    }
+
+    #[test]
+    fn yielding_backend_steps_aside_for_shared_models_only() {
+        let mut core = core_with(&[
+            (BackendId::Codex, &["gpt-6-luna"], &["codex-a"]),
+            (
+                BackendId::OpenCode,
+                &["gpt-6-luna", "glm-5.3-flash"],
+                &["oc-a"],
+            ),
+        ]);
+        core.set_yielding_backends([BackendId::OpenCode]);
+        core.acquire("codex-a");
+        let shared = core.select(0, None, "gpt-6-luna", Surface::OpenAI).unwrap();
+        assert_eq!(
+            shared.account_id, "codex-a",
+            "OpenCode yields even when idle"
+        );
+        let own = core
+            .select(0, None, "glm-5.3-flash", Surface::OpenAI)
+            .unwrap();
+        assert_eq!(own.account_id, "oc-a");
+    }
+
+    #[test]
+    fn clearing_a_renewal_makes_it_unknown() {
+        let mut core = core_with(&[(BackendId::Codex, &["gpt-5.5"], &["a", "b"])]);
+        core.set_weekly_renewal("a", Some(1_000));
+        core.set_weekly_renewal("b", Some(2_000));
+        core.set_weekly_renewal("a", None);
+        let s = core.select(0, None, "gpt-5.5", Surface::OpenAI).unwrap();
+        assert_eq!(s.account_id, "b");
     }
 
     #[test]

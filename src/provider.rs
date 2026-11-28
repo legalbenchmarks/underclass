@@ -31,6 +31,13 @@ pub trait Backend: Send + Sync {
 
     fn prepare_body(&self, _body: &mut Value) {}
 
+    /// Whether this backend steps aside for a model that another backend also serves. A
+    /// gateway with a broad catalog (OpenCode Go) yields, so it never takes traffic meant for a
+    /// first-party subscription, even when the catalogs overlap after a later refresh or edit.
+    fn yields_shared_models(&self) -> bool {
+        false
+    }
+
     fn auto_stream_usage(&self, _path: &str, _body: &mut Value) -> bool {
         false
     }

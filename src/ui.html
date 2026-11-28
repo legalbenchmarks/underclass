@@ -798,6 +798,11 @@ function copySnippet() {
   navigator.clipboard.writeText(document.getElementById('snippet').textContent);
 }
 
+// However the dialog closes (Esc included), never leave a typed key in the form.
+document.getElementById('flowDialog').addEventListener('close', () => {
+  document.getElementById('flowKey').value = '';
+});
+
 // One floating tooltip for every [data-tip] element: shows at once on hover, and is never
 // clipped by a scrolling table.
 const tip = document.getElementById('tip');

@@ -213,6 +213,12 @@ async fn async_serve(bind_override: Option<String>) -> Result<(), Box<dyn std::e
 
     let mut core = pool::PoolCore::new(&store, surfaces);
     core.set_inflight_cap(cfg.inflight_cap);
+    core.set_yielding_backends(
+        backends
+            .iter()
+            .filter(|(_, backend)| backend.yields_shared_models())
+            .map(|(id, _)| *id),
+    );
     let pool = Arc::new(Mutex::new(core));
 
     let state = Arc::new(proxy::AppState {
