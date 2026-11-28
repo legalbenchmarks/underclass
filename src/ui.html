@@ -46,7 +46,12 @@
   #accounts td, #accounts th { padding: 8px 8px; }
   .nowrap { white-space: nowrap; }
   .actions { display: flex; flex-wrap: nowrap; gap: 4px; justify-content: flex-end; }
-  .actions button, button.sm { padding: 3px 8px; font-size: 0.75rem; white-space: nowrap; }
+  button.sm { padding: 3px 8px; font-size: 0.75rem; white-space: nowrap; }
+  .actions button.icon { width: 28px; height: 28px; padding: 0; display: inline-flex; align-items: center; justify-content: center; }
+  .actions button.icon svg { width: 15px; height: 15px; stroke: currentColor; fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+  .actions button.icon.primary { color: #fff; }
+  .actions button.icon.danger { color: #f85149; }
+  .actions button.icon.danger:hover { color: #fff; }
   .toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
   .toolbar input, .toolbar select { width: auto; min-width: 0; flex: 0 1 auto; }
   .toolbar input[type=datetime-local] { width: 200px; }
@@ -75,7 +80,7 @@
       <h2 style="margin:0">Accounts</h2>
       <div class="row">
         <button class="primary" onclick="startFlow()">Add account</button>
-        <button onclick="refreshCopilotCatalog()">Refresh Copilot catalog</button>
+        <button id="copilotRefresh" onclick="refreshCopilotCatalog()" title="Re-read the model list from GitHub Copilot" hidden>Refresh Copilot catalog</button>
       </div>
     </div>
     <div class="table-wrap">
@@ -339,6 +344,18 @@ function formatResets(a) {
   return formatCredits(a.usage);
 }
 
+// Lucide-style 24px stroke icons for the account actions.
+const ICONS = {
+  enable: '<path d="M5 3l14 9-14 9V3z"/>',
+  disable: '<rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/>',
+  relogin: '<path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"/><path d="M10 17l5-5-5-5"/><path d="M15 12H3"/>',
+  reset: '<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/>',
+  remove: '<path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/>',
+};
+function iconButton(icon, title, onclick, cls = '') {
+  return `<button class="icon ${cls}" title="${title}" aria-label="${title}" onclick="${onclick}"><svg viewBox="0 0 24 24" aria-hidden="true">${ICONS[icon]}</svg></button>`;
+}
+
 function accountOrder(a, b) {
   return String(a.backend).localeCompare(String(b.backend))
     || String(a.label).localeCompare(String(b.label), undefined, { sensitivity: 'base' });
@@ -351,6 +368,7 @@ async function loadState() {
     const tbody = document.querySelector('#accounts tbody');
     tbody.innerHTML = '';
     data.accounts.sort(accountOrder);
+    document.getElementById('copilotRefresh').hidden = !data.accounts.some(a => a.backend === 'copilot');
     for (const a of data.accounts) {
       const tr = document.createElement('tr');
       tr.innerHTML = `<td class="backend">${esc(a.backend)}</td><td>${esc(a.label)}</td>
@@ -362,12 +380,11 @@ async function loadState() {
         <td class="nowrap">${formatScoped(a)}</td>
         <td class="nowrap">${formatResets(a)}</td>
         <td><div class="actions">
-          ${a.status === 'disabled' ? `<button onclick="acct('${a.id}','enable')">Enable</button>` : ''}
-          ${a.status === 'auth_error' ? `<button onclick="acct('${a.id}','enable')">Enable</button><button class="primary" onclick="relogin('${a.id}')">Re-login</button>` : ''}
-          ${a.backend === 'codex' && a.usage && a.usage.available_resets > 0 ? `<button onclick="useReset('${a.id}')">Use reset</button>` : ''}
-          ${a.backend === 'claude' && a.observation && a.observation.reset_credits > 0 ? `<button onclick="useReset('${a.id}')">Use reset</button>` : ''}
-          ${a.status !== 'disabled' ? `<button onclick="acct('${a.id}','disable')">Disable</button>` : ''}
-          <button class="danger" onclick="del('${a.id}')">Remove</button>
+          ${a.status === 'auth_error' ? iconButton('relogin', 'Re-login', `relogin('${a.id}')`, 'primary') : ''}
+          ${(a.backend === 'codex' && a.usage && a.usage.available_resets > 0) || (a.backend === 'claude' && a.observation && a.observation.reset_credits > 0) ? iconButton('reset', 'Use a banked reset', `useReset('${a.id}')`) : ''}
+          ${a.status === 'disabled' || a.status === 'auth_error' ? iconButton('enable', 'Enable', `acct('${a.id}','enable')`) : ''}
+          ${a.status !== 'disabled' ? iconButton('disable', 'Disable', `acct('${a.id}','disable')`) : ''}
+          ${iconButton('remove', 'Remove from pool', `del('${a.id}')`, 'danger')}
         </div></td>`;
       tbody.appendChild(tr);
     }
