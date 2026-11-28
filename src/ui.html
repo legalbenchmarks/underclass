@@ -345,7 +345,7 @@ function formatPlan(a) {
   if (!raw) return '—';
   const info = (PLAN_INFO[a.backend] || {})[String(raw).toLowerCase()];
   if (!info) return esc(raw);
-  return `<span class="plan" data-tip="${esc(info.name)}: ${esc(info.price)}">${esc(info.name)}</span>`;
+  return `<span class="plan" tabindex="0" data-tip="${esc(info.name)}: ${esc(info.price)}">${esc(info.name)}</span>`;
 }
 
 // @cc [owner:ghuntley,label:ui] account-scoped-windows
@@ -377,7 +377,7 @@ function formatMonthly(account, now = Date.now()) {
 // tooltip.
 function weekCell(a) {
   const scoped = formatScoped(a) || formatMonthly(a);
-  const attrs = scoped ? ` class="nowrap plan-hint" data-tip="${esc(scoped)}"` : ' class="nowrap"';
+  const attrs = scoped ? ` class="nowrap plan-hint" tabindex="0" data-tip="${esc(scoped)}"` : ' class="nowrap"';
   return `<td${attrs}>${formatRemaining(a, 604800)}</td>`;
 }
 
@@ -411,10 +411,12 @@ async function loadState() {
     const res = await api('/admin/api/state');
     const data = await res.json();
     const tbody = document.querySelector('#accounts tbody');
-    tbody.innerHTML = '';
+    // Re-rendering drops keyboard focus; wait while someone is tabbing through the table.
+    const accountsFocused = document.getElementById('accounts').contains(document.activeElement);
+    if (!accountsFocused) tbody.innerHTML = '';
     data.accounts.sort(accountOrder);
     document.getElementById('copilotRefresh').hidden = !data.accounts.some(a => a.backend === 'copilot');
-    for (const a of data.accounts) {
+    for (const a of (accountsFocused ? [] : data.accounts)) {
       const tr = document.createElement('tr');
       tr.innerHTML = `<td class="backend">${esc(a.backend)}</td><td>${esc(a.label)}</td>
         <td class="nowrap">${formatPlan(a)}</td>
@@ -434,6 +436,7 @@ async function loadState() {
     }
     const accountChoices = document.getElementById('usageAccounts');
     accountChoices.innerHTML = '';
+    if (!accountsFocused) refreshTip();
     for (const a of data.accounts) accountChoices.appendChild(new Option(a.label + ' (' + a.backend + ')', a.id));
     const rbody = document.querySelector('#requests tbody');
     rbody.innerHTML = '';
@@ -607,7 +610,11 @@ function snippet(catalog) {
   };
 }
 
-function esc(s) { const d = document.createElement('div'); d.textContent = String(s); return d.innerHTML; }
+// Safe in element content and in double- or single-quoted attributes.
+function esc(s) {
+  return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
 
 let catalogCache = [];
 async function loadCatalog() {
@@ -803,10 +810,20 @@ function placeTip(target) {
   if (top < 8) top = r.bottom + 6;
   tip.style.left = left + 'px'; tip.style.top = top + 'px';
 }
+let pointer = null;
 document.addEventListener('mouseover', e => {
+  pointer = { x: e.clientX, y: e.clientY };
   const target = e.target.closest && e.target.closest('[data-tip]');
   if (target) placeTip(target); else tip.classList.remove('show');
 });
+document.addEventListener('mouseleave', () => { pointer = null; tip.classList.remove('show'); });
+// After the table re-renders, the hovered element is gone: show the tip of whatever is under
+// the pointer now, or hide it.
+function refreshTip() {
+  const under = pointer && document.elementFromPoint(pointer.x, pointer.y);
+  const target = under && under.closest('[data-tip]');
+  if (target) placeTip(target); else tip.classList.remove('show');
+}
 document.addEventListener('focusin', e => {
   const target = e.target.closest && e.target.closest('[data-tip]');
   if (target) placeTip(target);

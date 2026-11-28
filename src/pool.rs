@@ -276,7 +276,7 @@ impl PoolCore {
                             .and_then(|models| models.get(model))
                             .is_some_and(|until_ms| *until_ms > now)
                 })
-                .map(|(id, s)| (core.placement_key(id, s.inflight), id))
+                .map(|(id, s)| (core.placement_key(id, s.inflight, now), id))
                 .collect();
             candidates.sort();
             candidates.into_iter().next().map(|(_, id)| id.clone())
@@ -304,9 +304,14 @@ impl PoolCore {
                             }
                             // Full: send this request to another account with room, keep the
                             // binding so the session returns once the bound account frees up.
+                            let has_room =
+                                |id: &String| self.accounts[id].inflight < self.inflight_cap;
                             let other = find_healthy(self, Some(backend), Some(bound_id.as_str()))
-                                .or_else(|| find_healthy(self, None, Some(bound_id.as_str())))
-                                .filter(|id| self.accounts[id].inflight < self.inflight_cap);
+                                .filter(has_room)
+                                .or_else(|| {
+                                    find_healthy(self, None, Some(bound_id.as_str()))
+                                        .filter(has_room)
+                                });
                             return Ok(match other {
                                 Some(next) => Selection {
                                     backend: self.accounts[&next].account.backend,
@@ -363,8 +368,9 @@ impl PoolCore {
     /// @cc [owner:ghuntley,label:pool] placement-order
     /// Placement MUST order accounts with room (in flight below the cap) before full ones; among
     /// accounts with room, the earliest known weekly renewal first, unknown renewals last, then
-    /// fewest in flight; among full accounts, fewest in flight. Ties break on account id.
-    fn placement_key(&self, account_id: &str, inflight: u32) -> PlacementKey {
+    /// fewest in flight; among full accounts, fewest in flight. Ties break on account id. A
+    /// renewal at or before `now` is stale (the poll has not caught up) and MUST count as unknown.
+    fn placement_key(&self, account_id: &str, inflight: u32, now: i64) -> PlacementKey {
         let full = inflight >= self.inflight_cap;
         let renewal = if full {
             0
@@ -372,6 +378,7 @@ impl PoolCore {
             self.weekly_renewals
                 .get(account_id)
                 .copied()
+                .filter(|ms| *ms > now)
                 .unwrap_or(i64::MAX)
         };
         (full, renewal, inflight)
@@ -508,6 +515,8 @@ impl PoolCore {
 
     pub fn remove_account(&mut self, account_id: &str) {
         self.accounts.remove(account_id);
+        self.weekly_renewals.remove(account_id);
+        self.model_cooldowns.remove(account_id);
         let keys: Vec<String> = self
             .bindings
             .iter()
@@ -719,6 +728,38 @@ mod tests {
             .unwrap();
         assert_eq!(again.account_id, first.account_id);
         assert_eq!(again.decision, Decision::StickyHit);
+    }
+
+    #[test]
+    fn full_sticky_account_overflows_to_another_backend_with_room() {
+        let mut core = core_with(&[
+            (BackendId::Codex, &["gpt-5.5"], &["a", "b"]),
+            (BackendId::Copilot, &["gpt-5.5"], &["c"]),
+        ]);
+        core.set_inflight_cap(1);
+        core.set_weekly_renewal("a", Some(1_000));
+        let first = core
+            .select(0, Some("k"), "gpt-5.5", Surface::OpenAI)
+            .unwrap();
+        assert_eq!(first.account_id, "a");
+        core.acquire("a");
+        core.acquire("b");
+        let spill = core
+            .select(1, Some("k"), "gpt-5.5", Surface::OpenAI)
+            .unwrap();
+        assert_eq!(spill.account_id, "c");
+        assert_eq!(spill.decision, Decision::StickyOverflow);
+    }
+
+    #[test]
+    fn a_renewal_in_the_past_counts_as_unknown() {
+        let mut core = core_with(&[(BackendId::Codex, &["gpt-5.5"], &["a", "b"])]);
+        core.set_weekly_renewal("a", Some(500));
+        core.set_weekly_renewal("b", Some(9_000));
+        let s = core
+            .select(1_000, None, "gpt-5.5", Surface::OpenAI)
+            .unwrap();
+        assert_eq!(s.account_id, "b", "a's renewal already passed");
     }
 
     #[test]

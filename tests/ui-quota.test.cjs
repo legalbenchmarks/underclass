@@ -148,3 +148,8 @@ test('the Add account dialog offers OpenCode Go by API key with a password field
   assert.match(dialog, /<input id="flowKey" type="password"/);
   assert.match(html, /<select id="catalogBackend"[\s\S]*?<option value="opencode">opencode<\/option>/);
 });
+
+test('esc makes text safe inside quoted attributes', () => {
+  assert.equal(context.esc(`a"b'c<d>&`), 'a&quot;b&#39;c&lt;d&gt;&amp;');
+  assert.doesNotMatch(context.formatPlan({ backend: 'claude', plan: 'x" onmouseover="alert(1)' }), /" onmouseover="/);
+});

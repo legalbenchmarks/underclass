@@ -97,6 +97,27 @@ async fn mock_responses(
     }
 
     // The mock OpenCode Go gateway: keys start with `oc-`.
+    if bearer.starts_with("oc-") && uri.path() == "/oc-usage" {
+        let weekly = if bearer == "oc-key-spent" {
+            r#"{"status":"rate-limited","percent":100,"resetsAt":"2099-01-05T00:00:00.000Z"}"#
+        } else {
+            r#"{"status":"ok","percent":10,"resetsAt":"2099-01-05T00:00:00.000Z"}"#
+        };
+        return axum::response::Response::builder()
+            .status(200)
+            .header("content-type", "application/json")
+            .body(Body::from(format!(
+                r#"{{"usage":{{"rolling":{{"status":"ok","percent":0,"resetsAt":"2099-01-01T05:00:00.000Z"}},"weekly":{weekly},"monthly":{{"status":"ok","percent":20,"resetsAt":"2099-01-30T00:00:00.000Z"}}}}}}"#
+            )))
+            .unwrap();
+    }
+    if bearer.starts_with("oc-") && uri.path().ends_with("/models") {
+        return axum::response::Response::builder()
+            .status(200)
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"object":"list","data":[]}"#))
+            .unwrap();
+    }
     if bearer.starts_with("oc-") {
         let header = |name: &str| {
             headers
@@ -433,6 +454,10 @@ fn mock_upstream() -> &'static Arc<Mutex<MockState>> {
             std::env::set_var("UNDERCLASS_CLAUDE_UPSTREAM", format!("http://{addr}"));
             std::env::set_var("UNDERCLASS_OPENCODE_UPSTREAM", format!("http://{addr}"));
             std::env::set_var(
+                "UNDERCLASS_OPENCODE_USAGE_URL",
+                format!("http://{addr}/oc-usage"),
+            );
+            std::env::set_var(
                 "UNDERCLASS_CLAUDE_TOKEN_URL",
                 format!("http://{addr}/v1/oauth/token"),
             );
@@ -597,6 +622,10 @@ async fn spawn_app(
         .route(
             "/admin/api/accounts/{id}/enable",
             axum::routing::post(underclass::ui::enable_account),
+        )
+        .route(
+            "/admin/api/accounts/api-key",
+            axum::routing::post(underclass::ui::add_api_key),
         )
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
@@ -1844,4 +1873,61 @@ async fn e2e_opencode_sends_a_session_learns_the_plan_and_never_cools_on_400() {
     assert!(rows.iter().any(|r| r.backend == "opencode"
         && r.input_tokens == Some(7)
         && r.output_tokens == Some(2)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn e2e_opencode_key_add_keeps_disables_cools_spent_keys_and_refuses_duplicates() {
+    let _mock = mock_upstream();
+    let store = Arc::new(Store::in_memory().unwrap());
+    let mut disabled = account("acc-oc-off", BackendId::OpenCode, "unused-access");
+    disabled.refresh_token = Some("oc-key-old".into());
+    disabled.status = AccountStatus::Disabled;
+    store.upsert_account(&disabled);
+    let (base, _logs) = spawn_app(store.clone(), 60_000).await;
+    let http = reqwest::Client::new();
+    let add = |body: serde_json::Value| {
+        http.post(format!("{base}/admin/api/accounts/api-key"))
+            .header("Authorization", "Bearer unused")
+            .json(&body)
+            .send()
+    };
+
+    let replaced = add(serde_json::json!({
+        "backend": "opencode", "key": "oc-key-new", "replace_account": "acc-oc-off"
+    }))
+    .await
+    .unwrap();
+    assert_eq!(replaced.status(), 200, "{}", replaced.text().await.unwrap());
+    let after = store.get_account("acc-oc-off").unwrap();
+    assert_eq!(
+        after.status,
+        AccountStatus::Disabled,
+        "a new key must not undo a disable"
+    );
+    assert_eq!(after.refresh_token.as_deref(), Some("oc-key-new"));
+
+    let spent =
+        add(serde_json::json!({"backend": "opencode", "label": "spent", "key": "oc-key-spent"}))
+            .await
+            .unwrap();
+    assert_eq!(spent.status(), 200);
+    let spent_account = store
+        .list_accounts()
+        .into_iter()
+        .find(|a| a.refresh_token.as_deref() == Some("oc-key-spent"))
+        .unwrap();
+    assert_eq!(
+        spent_account.status,
+        AccountStatus::Cooling,
+        "a spent key cools at once"
+    );
+    assert!(spent_account.reset_at > 0);
+
+    let duplicate =
+        add(serde_json::json!({"backend": "opencode", "label": "again", "key": "oc-key-spent"}))
+            .await
+            .unwrap();
+    assert_eq!(duplicate.status(), 409);
+    let body = duplicate.text().await.unwrap();
+    assert!(!body.contains("oc-key-spent"), "the key is never echoed");
 }

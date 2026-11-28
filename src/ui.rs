@@ -397,10 +397,14 @@ fn key_error(status: StatusCode, error: &str, message: &str) -> Response {
 /// → 502), MUST reject with 409 a key that another account of the backend already holds, and MUST
 /// never echo the key in a response or log. With `replace_account` it MUST replace that account's
 /// key and return it to Healthy; otherwise it MUST create an account labeled as given.
+/// Serializes API-key adds, so two concurrent requests cannot both pass the duplicate check.
+static API_KEY_ADD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 pub async fn add_api_key(
     State(state): State<Arc<AppState>>,
     body: Option<Json<ApiKeyBody>>,
 ) -> Response {
+    let _serialized = API_KEY_ADD.lock().await;
     let Some(Json(body)) = body else {
         return key_error(StatusCode::BAD_REQUEST, "bad_request", "missing body");
     };
@@ -477,10 +481,21 @@ pub async fn add_api_key(
         }
     };
     let account = match replacing {
-        Some(mut account) => {
+        Some(stale) => {
+            // Re-read after the validation call: the account may have changed meanwhile.
+            let Some(mut account) = state.store.get_account(&stale.id) else {
+                return key_error(StatusCode::NOT_FOUND, "unknown_account", "unknown account");
+            };
             account.refresh_token = Some(key.clone());
-            account.status = AccountStatus::Healthy;
-            account.reset_at = 0;
+            // A new key heals a credential failure or a spent quota; an operator's disable
+            // (or the free-plan gate) stays.
+            if matches!(
+                account.status,
+                AccountStatus::AuthError | AccountStatus::Cooling
+            ) {
+                account.status = AccountStatus::Healthy;
+                account.reset_at = 0;
+            }
             if let Some(label) = label {
                 account.label = label;
             }
@@ -494,6 +509,13 @@ pub async fn add_api_key(
             account
         }
     };
+    let mut account = account;
+    // The validated usage already says whether the key is spent: cool it now rather than
+    // serving 429s until the next poll.
+    if let Some((status, until)) = snapshot.cooling_transition(&account, now_ms()) {
+        account.status = status;
+        account.reset_at = until;
+    }
     state.store.upsert_account(&account);
     {
         let mut pool = state.pool.lock().unwrap();

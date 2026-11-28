@@ -1223,6 +1223,7 @@ fn test_placement_prefers_room_then_soonest_renewal(tc: TestCase) {
             has_room(&chosen),
             "picked a full account while another had room"
         );
+        // A renewal at or before `now` (0 here) never happens: generated renewals are >= 1.
         let chosen_renewal = renewals[&chosen].unwrap_or(i64::MAX);
         for id in built.accounts.iter().filter(|id| has_room(id)) {
             assert!(renewals[id].unwrap_or(i64::MAX) >= chosen_renewal);
