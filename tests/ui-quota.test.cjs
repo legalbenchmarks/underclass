@@ -10,7 +10,7 @@ const createElement = () => {
   Object.defineProperty(node, 'textContent', { set(v) { node.innerHTML = String(v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); } });
   return node;
 };
-const context = vm.createContext({ setInterval() {}, document: { createElement, getElementById() { return { addEventListener() {}, showModal() {} }; } } });
+const context = vm.createContext({ addEventListener() {}, setInterval() {}, document: { createElement, getElementById() { return { addEventListener() {}, showModal() {}, classList: { add() {}, remove() {} } }; }, addEventListener() {} } });
 // Execute the dashboard's actual script, including its startup calls with a minimal DOM.
 context.localStorage = { getItem() { return ''; } };
 context.fetch = async () => ({ status: 200, json: async () => ({}) });
@@ -106,7 +106,7 @@ test('Accounts sort by backend, then label regardless of case', () => {
 });
 
 test('Plans show their current name with the list price on hover', () => {
-  assert.match(context.formatPlan({ backend: 'claude', plan: 'ultra' }), /title="Ultra: \$200 \/ month[^"]*">Ultra</);
+  assert.match(context.formatPlan({ backend: 'claude', plan: 'ultra' }), /data-tip="Ultra: \$200 \/ month[^"]*">Ultra</);
   assert.match(context.formatPlan({ backend: 'codex', plan: 'promax' }), />Pro \(Max\)</);
   assert.equal(context.formatPlan({ backend: 'copilot', plan: 'individual' }), 'individual');
   assert.equal(context.formatPlan({ backend: 'claude' }), '—');

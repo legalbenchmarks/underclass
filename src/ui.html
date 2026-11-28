@@ -61,6 +61,10 @@
   .plan { border-bottom: 1px dotted #8b949e; cursor: help; text-transform: capitalize; }
   .backend { color: #8b949e; }
   .plan-hint { cursor: help; }
+  #tip { position: fixed; z-index: 1000; pointer-events: none; max-width: 320px; padding: 6px 10px; border-radius: 6px;
+    background: #1f2937; color: #e6edf3; border: 1px solid #30363d; font-size: 0.78rem; line-height: 1.4; white-space: pre-line;
+    box-shadow: 0 4px 12px rgba(0,0,0,.4); opacity: 0; transition: opacity .08s; }
+  #tip.show { opacity: 1; }
   .plan-hint::after { content: ' ⓘ'; color: #8b949e; font-size: 0.75rem; }
   .bad { color: #f85149; }
   .strip { display: flex; align-items: flex-end; gap: 1px; height: 80px; margin: 10px 0 4px; border-bottom: 1px solid #30363d; }
@@ -187,6 +191,8 @@
     </div>
   </details>
 </main>
+
+<div id="tip" role="tooltip"></div>
 
 <dialog id="flowDialog">
   <h2 id="flowTitle">Add account</h2>
@@ -321,7 +327,7 @@ function formatPlan(a) {
   if (!raw) return '—';
   const info = (PLAN_INFO[a.backend] || {})[String(raw).toLowerCase()];
   if (!info) return esc(raw);
-  return `<span class="plan" title="${esc(info.name)}: ${esc(info.price)}">${esc(info.name)}</span>`;
+  return `<span class="plan" data-tip="${esc(info.name)}: ${esc(info.price)}">${esc(info.name)}</span>`;
 }
 
 // @cc [owner:ghuntley,label:ui] account-scoped-windows
@@ -341,7 +347,7 @@ function formatScoped(account, now = Date.now()) {
 // The weekly cell; model-scoped windows (such as Fable) show in its tooltip.
 function weekCell(a) {
   const scoped = formatScoped(a);
-  const attrs = scoped ? ` class="nowrap plan-hint" title="${esc(scoped)}"` : ' class="nowrap"';
+  const attrs = scoped ? ` class="nowrap plan-hint" data-tip="${esc(scoped)}"` : ' class="nowrap"';
   return `<td${attrs}>${formatRemaining(a, 604800)}</td>`;
 }
 
@@ -362,7 +368,7 @@ const ICONS = {
   remove: '<path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/>',
 };
 function iconButton(icon, title, onclick, cls = '') {
-  return `<button class="icon ${cls}" title="${title}" aria-label="${title}" onclick="${onclick}"><svg viewBox="0 0 24 24" aria-hidden="true">${ICONS[icon]}</svg></button>`;
+  return `<button class="icon ${cls}" data-tip="${title}" aria-label="${title}" onclick="${onclick}"><svg viewBox="0 0 24 24" aria-hidden="true">${ICONS[icon]}</svg></button>`;
 }
 
 function accountOrder(a, b) {
@@ -709,6 +715,29 @@ async function refreshCopilotCatalog() {
 function copySnippet() {
   navigator.clipboard.writeText(document.getElementById('snippet').textContent);
 }
+
+// One floating tooltip for every [data-tip] element: shows at once on hover, and is never
+// clipped by a scrolling table.
+const tip = document.getElementById('tip');
+function placeTip(target) {
+  tip.textContent = target.getAttribute('data-tip');
+  tip.classList.add('show');
+  const r = target.getBoundingClientRect(), t = tip.getBoundingClientRect();
+  let left = Math.min(Math.max(8, r.left + r.width / 2 - t.width / 2), innerWidth - t.width - 8);
+  let top = r.top - t.height - 6;
+  if (top < 8) top = r.bottom + 6;
+  tip.style.left = left + 'px'; tip.style.top = top + 'px';
+}
+document.addEventListener('mouseover', e => {
+  const target = e.target.closest && e.target.closest('[data-tip]');
+  if (target) placeTip(target); else tip.classList.remove('show');
+});
+document.addEventListener('focusin', e => {
+  const target = e.target.closest && e.target.closest('[data-tip]');
+  if (target) placeTip(target);
+});
+document.addEventListener('focusout', () => tip.classList.remove('show'));
+addEventListener('scroll', () => tip.classList.remove('show'), true);
 
 // Collapsed sections query their data the first time they are opened.
 let statsLoaded = false;
