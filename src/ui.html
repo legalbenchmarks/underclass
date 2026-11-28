@@ -3,12 +3,12 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>underclass — codex/copilot pool</title>
+<title>underclass pool</title>
 <style>
   :root { color-scheme: dark; }
   * { box-sizing: border-box; }
   body { font-family: ui-sans-serif, system-ui, sans-serif; margin: 0; background: #0d1117; color: #e6edf3; }
-  main { max-width: 1080px; margin: 0 auto; padding: 24px; }
+  main { max-width: 1320px; margin: 0 auto; padding: 24px; }
   h1 { font-size: 1.3rem; } h1 small { color: #8b949e; font-weight: normal; }
   h2 { font-size: 1rem; margin: 28px 0 8px; color: #c9d1d9; }
   button { background: #21262d; color: #e6edf3; border: 1px solid #30363d; border-radius: 6px; padding: 6px 12px; cursor: pointer; font-size: 0.85rem; }
@@ -34,6 +34,38 @@
   .spin { display: inline-block; animation: spin 1s linear infinite; }
   @keyframes spin { to { transform: rotate(360deg); } }
   section.card { background: #161b22; border: 1px solid #21262d; border-radius: 10px; padding: 16px; margin-top: 16px; }
+  details.card { background: #161b22; border: 1px solid #21262d; border-radius: 10px; margin-top: 12px; }
+  details.card > summary { cursor: pointer; padding: 12px 16px; font-weight: 600; font-size: 0.95rem; color: #c9d1d9; list-style: none; display: flex; align-items: center; gap: 8px; }
+  details.card > summary::-webkit-details-marker { display: none; }
+  details.card > summary::before { content: '▸'; color: #8b949e; transition: transform .15s; }
+  details.card[open] > summary::before { transform: rotate(90deg); }
+  details.card > summary .muted { font-weight: normal; }
+  details.card > .body { padding: 0 16px 16px; }
+  .table-wrap { overflow-x: auto; margin-top: 8px; }
+  #accounts td { vertical-align: top; }
+  #accounts td, #accounts th { padding: 8px 8px; }
+  .nowrap { white-space: nowrap; }
+  .actions { display: flex; flex-wrap: nowrap; gap: 4px; justify-content: flex-end; }
+  button.sm { padding: 3px 8px; font-size: 0.75rem; white-space: nowrap; }
+  .actions button.icon { width: 28px; height: 28px; padding: 0; display: inline-flex; align-items: center; justify-content: center; }
+  .actions button.icon svg { width: 15px; height: 15px; stroke: currentColor; fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+  .actions button.icon.primary { color: #fff; }
+  .actions button.icon.danger { color: #f85149; }
+  .actions button.icon.danger:hover { color: #fff; }
+  .toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .toolbar input, .toolbar select { width: auto; min-width: 0; flex: 0 1 auto; }
+  .toolbar input[type=datetime-local] { width: 200px; }
+  .toolbar input:not([type]) { width: 160px; }
+  .toolbar label, label.inline { display: inline-flex; align-items: center; gap: 4px; margin: 0; font-size: 0.8rem; color: #8b949e; white-space: nowrap; }
+  .toolbar label input, label.inline input { width: auto; }
+  .plan { border-bottom: 1px dotted #8b949e; cursor: help; text-transform: capitalize; }
+  .backend { color: #8b949e; }
+  .plan-hint { cursor: help; }
+  #tip { position: fixed; z-index: 1000; pointer-events: none; max-width: 320px; padding: 6px 10px; border-radius: 6px;
+    background: #1f2937; color: #e6edf3; border: 1px solid #30363d; font-size: 0.78rem; line-height: 1.4; white-space: pre-line;
+    box-shadow: 0 4px 12px rgba(0,0,0,.4); opacity: 0; transition: opacity .08s; }
+  #tip.show { opacity: 1; }
+  .plan-hint::after { content: ' ⓘ'; color: #8b949e; font-size: 0.75rem; }
   .bad { color: #f85149; }
   .strip { display: flex; align-items: flex-end; gap: 1px; height: 80px; margin: 10px 0 4px; border-bottom: 1px solid #30363d; }
   .strip > div { flex: 1 1 0; display: flex; flex-direction: column-reverse; min-width: 1px; height: 100%; }
@@ -47,27 +79,30 @@
 </head>
 <body>
 <main>
-  <h1>underclass <small>pooled codex + copilot subscriptions</small></h1>
+  <h1>underclass <small>pooled Codex, Copilot, Claude and OpenCode Go subscriptions</small></h1>
 
   <section class="card">
     <div class="row" style="justify-content: space-between">
       <h2 style="margin:0">Accounts</h2>
       <div class="row">
-        <button onclick="startFlow()">Add account</button>
-        <button onclick="refreshCopilotCatalog()">Refresh Copilot catalog</button>
+        <button class="primary" onclick="startFlow()">Add account</button>
+        <button id="copilotRefresh" onclick="refreshCopilotCatalog()" title="Re-read the model list from GitHub Copilot" hidden>Refresh Copilot catalog</button>
       </div>
     </div>
+    <div class="table-wrap">
     <table id="accounts">
-      <thead><tr><th>label</th><th>backend</th><th>plan</th><th>status</th><th>in-flight</th><th>sticky sessions</th><th>5h</th><th>1 week</th><th>banked resets</th><th></th></tr></thead>
+      <thead><tr><th>backend</th><th>label</th><th>plan</th><th>status</th><th title="requests in flight / sticky sessions">in-flight / sticky</th><th>5h</th><th>1 week</th><th>banked resets</th><th></th></tr></thead>
       <tbody></tbody>
     </table>
-    <p class="muted">Healthy accounts serve requests. Quota exhaustion moves an account to <b>cooling</b> until its window resets — it stays configured. <b>auth error</b> accounts need re-login.</p>
+    </div>
+    <p class="muted">Healthy accounts serve requests. Quota exhaustion moves an account to <b>cooling</b> until its window resets. It stays configured. <b>auth error</b> accounts need re-login.</p>
   </section>
 
-  <section class="card">
-    <h2 style="margin-top:0">Statistics</h2>
-    <p class="muted">Requests, sessions (prompt-cache keys), tokens, concurrency, stream outcomes, and upstream events — capacity (<i>overloaded</i>), policy refusals, quota — over time. Times in UTC.</p>
-    <div class="row" style="flex-wrap:wrap">
+  <details class="card" id="statsCard">
+    <summary>Statistics <span class="muted">requests, tokens, concurrency, upstream events</span></summary>
+    <div class="body">
+    <p class="muted">Requests, sessions (prompt-cache keys), tokens, concurrency, stream outcomes, and upstream events (capacity <i>overloaded</i>, policy refusals, quota) over time. Times in UTC.</p>
+    <div class="toolbar">
       <select id="statsRange" aria-label="Range" style="width:auto">
         <option value="24h|hour">24 hours (hourly)</option>
         <option value="7d|hour">7 days (hourly)</option>
@@ -86,13 +121,15 @@
     <p id="statsTotals" class="muted"></p>
     <div id="statsStrip" class="strip" aria-label="Upstream events per bucket"></div>
     <div id="statsLegend" class="legend"></div>
-    <table id="statsTable" style="margin-top:12px"><thead><tr><th></th><th>requests</th><th>sessions</th><th>tokens in</th><th>tokens out</th><th>peak</th><th>mean</th><th>failed</th><th>overloaded</th><th>policy</th><th>quota</th><th>cooling</th><th>saturated</th></tr></thead><tbody></tbody></table>
-  </section>
+    <div class="table-wrap"><table id="statsTable"><thead><tr><th></th><th>requests</th><th>sessions</th><th>tokens in</th><th>tokens out</th><th>peak</th><th>mean</th><th>failed</th><th>overloaded</th><th>policy</th><th>quota</th><th>cooling</th><th>saturated</th></tr></thead><tbody></tbody></table></div>
+    </div>
+  </details>
 
-  <section class="card">
-    <h2 style="margin-top:0">Token accounting</h2>
+  <details class="card" id="usageCard">
+    <summary>Token accounting <span class="muted">per model, account and cache key</span></summary>
+    <div class="body">
     <p class="muted">Upstream reported tokens. Requests without usage are counted as unknown. Default range: current UTC month.</p>
-    <div class="row" style="flex-wrap:wrap">
+    <div class="toolbar">
       <input id="usageFrom" type="datetime-local" aria-label="From UTC" title="From UTC">
       <input id="usageTo" type="datetime-local" aria-label="To UTC" title="To UTC">
       <input id="usageModel" placeholder="model" aria-label="Model">
@@ -102,41 +139,49 @@
       <label><input id="usageMissingKey" type="checkbox"> no cache key</label>
       <button onclick="loadUsage()">Query</button>
     </div>
-    <div class="row" style="flex-wrap:wrap;margin-top:8px">
+    <div class="toolbar" style="margin-top:8px">
+      <span class="muted">group by</span>
       <label><input id="groupModel" type="checkbox" checked> model</label>
       <label><input id="groupAccount" type="checkbox" checked> account</label>
       <label><input id="groupKey" type="checkbox"> cache key</label>
     </div>
     <p id="usageTotals" class="muted"></p>
-    <table id="usageGroups"><thead><tr><th>model</th><th>account</th><th>cache key</th><th>requests</th><th>unknown</th><th>input</th><th>output</th></tr></thead><tbody></tbody></table>
-    <button id="usageMoreGroups" onclick="loadMoreUsageGroups()">More groups</button>
+    <div class="table-wrap"><table id="usageGroups"><thead><tr><th>model</th><th>account</th><th>cache key</th><th>requests</th><th>unknown</th><th>input</th><th>output</th></tr></thead><tbody></tbody></table></div>
+    <button class="sm" id="usageMoreGroups" onclick="loadMoreUsageGroups()">More groups</button>
     <h2>Request details</h2>
-    <table id="usageDetails"><thead><tr><th>time</th><th>request id</th><th>model</th><th>account</th><th>cache key</th><th>status</th><th>input</th><th>output</th></tr></thead><tbody></tbody></table>
-    <button id="usageMore" onclick="loadMoreUsage()">More requests</button>
-  </section>
+    <div class="table-wrap"><table id="usageDetails"><thead><tr><th>time</th><th>request id</th><th>model</th><th>account</th><th>cache key</th><th>status</th><th>input</th><th>output</th></tr></thead><tbody></tbody></table></div>
+    <button class="sm" id="usageMore" onclick="loadMoreUsage()">More requests</button>
+    </div>
+  </details>
 
-  <section class="card">
-    <h2 style="margin-top:0">Recent requests</h2>
-    <table id="requests">
+  <details class="card">
+    <summary>Recent requests <span class="muted">last 50</span></summary>
+    <div class="body">
+    <div class="table-wrap"><table id="requests">
       <thead><tr><th>time</th><th>request id</th><th>model</th><th>backend</th><th>account</th><th>sticky</th><th>status</th><th>ms</th></tr></thead>
       <tbody></tbody>
-    </table>
-  </section>
+    </table></div>
+    </div>
+  </details>
 
-  <section class="card">
-    <h2 style="margin-top:0">Use with opencode</h2>
+  <details class="card">
+    <summary>Use with opencode</summary>
+    <div class="body">
     <p class="muted">Run <code>underclass connect</code>, or paste this into <code>~/.config/opencode/opencode.json</code>:</p>
     <pre id="snippet"></pre>
     <button onclick="copySnippet()">Copy</button>
-  </section>
+    </div>
+  </details>
 
-  <section class="card">
-    <h2 style="margin-top:0">Model catalog</h2>
+  <details class="card">
+    <summary>Model catalog</summary>
+    <div class="body">
     <label>backend</label>
     <select id="catalogBackend" onchange="loadCatalog()">
       <option value="codex">codex</option>
       <option value="copilot">copilot</option>
       <option value="claude">claude</option>
+      <option value="opencode">opencode</option>
     </select>
     <label>models (JSON array of {id, name, context, input, output})</label>
     <textarea id="catalogEditor" rows="10"></textarea>
@@ -144,8 +189,11 @@
       <button class="primary" onclick="saveCatalog()">Save catalog</button>
       <span id="catalogMsg" class="muted"></span>
     </div>
-  </section>
+    </div>
+  </details>
 </main>
+
+<div id="tip" role="tooltip"></div>
 
 <dialog id="flowDialog">
   <h2 id="flowTitle">Add account</h2>
@@ -155,10 +203,18 @@
       <option value="codex">ChatGPT / Codex</option>
       <option value="copilot">GitHub Copilot</option>
       <option value="claude">Claude Code (Anthropic)</option>
+      <option value="opencode">OpenCode Go (API key)</option>
     </select>
     <div id="enterpriseWrap" style="display:none">
       <label>GitHub Enterprise URL or domain (blank for github.com)</label>
       <input id="flowEnterprise" placeholder="company.ghe.com">
+    </div>
+    <div id="apiKeyWrap" style="display:none">
+      <label for="flowKeyLabel">label</label>
+      <input id="flowKeyLabel" placeholder="team Go Plus" autocomplete="off">
+      <label for="flowKey">API key</label>
+      <input id="flowKey" type="password" autocomplete="off" placeholder="from opencode.ai, Go plan">
+      <p class="muted">The key is checked against OpenCode's usage API before it is stored.</p>
     </div>
     <div class="row" style="margin-top:16px">
       <button class="primary" onclick="beginFlow()">Continue</button>
@@ -233,12 +289,17 @@ function formatRenewal(resetAt, now) {
 }
 
 // @cc [owner:ghuntley,label:ui] account-quota-remaining
-// Both providers MUST show percent remaining in the matching duration column;
+// Every provider with quota windows MUST show percent remaining in the matching duration column
+// (OpenCode Go: rolling as 5h, weekly as 1 week);
 // each renewal MUST use that same window's deadline, regardless of account status.
 // Absent windows MUST remain unknown rather than imply unused quota.
 function formatRemaining(account, seconds, now = Date.now()) {
   let used, resetAt;
-  if (account.backend === 'claude') {
+  if (account.backend === 'opencode') {
+    const meter = account.observation?.[seconds === 18000 ? 'rolling' : 'weekly'];
+    used = meter?.percent;
+    resetAt = meter?.resets_at_ms;
+  } else if (account.backend === 'claude') {
     const key = seconds === 18000 ? 'five_hour' : 'seven_day';
     const window = account.observation?.[key];
     const utilization = window?.utilization;
@@ -256,32 +317,126 @@ function formatRemaining(account, seconds, now = Date.now()) {
   return `${remaining}<br><span class="muted">${formatRenewal(resetAt, now)}</span>`;
 }
 
+// List prices, USD per month, as published in November 2026. Keyed by backend, then by the
+// lowercased plan the backend reports. A plan missing here shows its name without a price.
+const PLAN_INFO = {
+  claude: {
+    pro: { name: 'Pro', price: '$20 / month' },
+    max: { name: 'Max', price: '$100 / month (5x Pro)' },
+    ultra: { name: 'Ultra', price: '$200 / month (formerly Max 20x)' },
+    team: { name: 'Team', price: '$25 / seat / month' },
+    enterprise: { name: 'Enterprise', price: 'custom' },
+  },
+  opencode: {
+    go: { name: 'Go', price: '$10 / month' },
+    'go-plus': { name: 'Go Plus', price: '$40 / month' },
+  },
+  codex: {
+    plus: { name: 'Plus', price: '$20 / month' },
+    pro: { name: 'Pro', price: '$200 / month' },
+    promax: { name: 'Pro (Max)', price: '$500 / month' },
+    team: { name: 'Team', price: 'per seat' },
+    business: { name: 'Business', price: 'per seat' },
+    enterprise: { name: 'Enterprise', price: 'custom' },
+  },
+};
+function formatPlan(a) {
+  const raw = a.plan || (a.observation && a.observation.plan);
+  if (!raw) return '—';
+  const info = (PLAN_INFO[a.backend] || {})[String(raw).toLowerCase()];
+  if (!info) return esc(raw);
+  return `<span class="plan" tabindex="0" data-tip="${esc(info.name)}: ${esc(info.price)}">${esc(info.name)}</span>`;
+}
+
+// @cc [owner:ghuntley,label:ui] account-scoped-windows
+// Model-scoped weekly windows MUST show the model, percent remaining and renewal, one line
+// each; accounts without them MUST yield an empty string rather than imply unused quota.
+function formatScoped(account, now = Date.now()) {
+  const scoped = account.observation?.scoped;
+  if (!Array.isArray(scoped) || scoped.length === 0) return '';
+  return scoped.map(w => {
+    const left = typeof w.utilization === 'number'
+      ? Math.round(Math.max(0, Math.min(100, 100 - w.utilization * 100))) + '% left'
+      : 'unknown';
+    return `${w.model} week: ${left}, ${formatRenewal(w.resets_at_ms, now).toLowerCase()}`;
+  }).join('\n');
+}
+
+// @cc [owner:ghuntley,label:ui] opencode-monthly-tooltip
+// The OpenCode Go monthly meter MUST show its percent left and renewal in the 1 week cell's
+// tooltip; an absent meter MUST yield an empty string rather than imply unused quota.
+function formatMonthly(account, now = Date.now()) {
+  if (account.backend !== 'opencode') return '';
+  const meter = account.observation?.monthly;
+  if (typeof meter?.percent !== 'number' || !Number.isFinite(meter.percent)) return '';
+  const left = Math.round(Math.max(0, Math.min(100, 100 - meter.percent))) + '% left';
+  return `Month: ${left}, ${formatRenewal(meter.resets_at_ms, now).toLowerCase()}`;
+}
+
+// The weekly cell; model-scoped windows (such as Fable) and the OpenCode Go month show in its
+// tooltip.
+function weekCell(a) {
+  const scoped = formatScoped(a) || formatMonthly(a);
+  const attrs = scoped ? ` class="nowrap plan-hint" tabindex="0" data-tip="${esc(scoped)}"` : ' class="nowrap"';
+  return `<td${attrs}>${formatRemaining(a, 604800)}</td>`;
+}
+
+function formatResets(a) {
+  if (a.backend === 'claude') {
+    const n = a.observation?.reset_credits;
+    return typeof n === 'number' ? `${n} available` : '—';
+  }
+  return formatCredits(a.usage);
+}
+
+// Lucide-style 24px stroke icons for the account actions.
+const ICONS = {
+  enable: '<path d="M5 3l14 9-14 9V3z"/>',
+  disable: '<rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/>',
+  relogin: '<path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"/><path d="M10 17l5-5-5-5"/><path d="M15 12H3"/>',
+  reset: '<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/>',
+  remove: '<path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/>',
+};
+function iconButton(icon, title, onclick, cls = '') {
+  return `<button class="icon ${cls}" data-tip="${title}" aria-label="${title}" onclick="${onclick}"><svg viewBox="0 0 24 24" aria-hidden="true">${ICONS[icon]}</svg></button>`;
+}
+
+function accountOrder(a, b) {
+  return String(a.backend).localeCompare(String(b.backend))
+    || String(a.label).localeCompare(String(b.label), undefined, { sensitivity: 'base' });
+}
+
 async function loadState() {
   try {
     const res = await api('/admin/api/state');
     const data = await res.json();
     const tbody = document.querySelector('#accounts tbody');
-    tbody.innerHTML = '';
-    for (const a of data.accounts) {
+    // Re-rendering drops keyboard focus; wait while someone is tabbing through the table.
+    const accountsFocused = document.getElementById('accounts').contains(document.activeElement);
+    if (!accountsFocused) tbody.innerHTML = '';
+    data.accounts.sort(accountOrder);
+    document.getElementById('copilotRefresh').hidden = !data.accounts.some(a => a.backend === 'copilot');
+    for (const a of (accountsFocused ? [] : data.accounts)) {
       const tr = document.createElement('tr');
-      tr.innerHTML = `<td>${esc(a.label)}</td><td>${a.backend}</td>
-        <td>${esc(a.plan || (a.observation && a.observation.plan) || '—')}</td>
-        <td><span class="badge ${a.status}">${a.status}</span></td>
-        <td>${a.inflight}</td><td>${a.sticky_sessions}</td>
-        <td>${formatRemaining(a, 18000)}</td>
-        <td>${formatRemaining(a, 604800)}</td>
-        <td>${formatCredits(a.usage)}</td>
-        <td class="row">
-          ${a.status === 'disabled' ? `<button onclick="acct('${a.id}','enable')">Enable</button>` : `<button onclick="acct('${a.id}','disable')">Disable</button>`}
-          ${a.status === 'auth_error' ? `<button onclick="acct('${a.id}','enable')">Enable</button><button class="primary" onclick="relogin('${a.id}')">Re-login</button>` : ''}
-          ${a.backend === 'codex' && a.usage && a.usage.available_resets > 0 ? `<button onclick="useReset('${a.id}')">Use reset</button>` : ''}
-          ${a.backend === 'claude' && a.observation && a.observation.reset_credits > 0 ? `<button onclick="useReset('${a.id}')">Use reset</button>` : ''}
-          <button class="danger" onclick="del('${a.id}')">Remove</button>
-        </td>`;
+      tr.innerHTML = `<td class="backend">${esc(a.backend)}</td><td>${esc(a.label)}</td>
+        <td class="nowrap">${formatPlan(a)}</td>
+        <td><span class="badge ${a.status}">${esc(String(a.status).replace('_', ' '))}</span></td>
+        <td class="nowrap">${a.inflight} / ${a.sticky_sessions}</td>
+        <td class="nowrap">${formatRemaining(a, 18000)}</td>
+        ${weekCell(a)}
+        <td class="nowrap">${formatResets(a)}</td>
+        <td><div class="actions">
+          ${a.status === 'auth_error' ? iconButton('relogin', a.backend === 'opencode' ? 'Replace key' : 'Re-login', `relogin('${a.id}', '${a.backend}')`, 'primary') : ''}
+          ${(a.backend === 'codex' && a.usage && a.usage.available_resets > 0) || (a.backend === 'claude' && a.observation && a.observation.reset_credits > 0) ? iconButton('reset', 'Use a banked reset', `useReset('${a.id}')`) : ''}
+          ${a.status === 'disabled' || a.status === 'auth_error' ? iconButton('enable', 'Enable', `acct('${a.id}','enable')`) : ''}
+          ${a.status !== 'disabled' ? iconButton('disable', 'Disable', `acct('${a.id}','disable')`) : ''}
+          ${iconButton('remove', 'Remove from pool', `del('${a.id}')`, 'danger')}
+        </div></td>`;
       tbody.appendChild(tr);
     }
     const accountChoices = document.getElementById('usageAccounts');
     accountChoices.innerHTML = '';
+    if (!accountsFocused) refreshTip();
     for (const a of data.accounts) accountChoices.appendChild(new Option(a.label + ' (' + a.backend + ')', a.id));
     const rbody = document.querySelector('#requests tbody');
     rbody.innerHTML = '';
@@ -294,7 +449,6 @@ async function loadState() {
       rbody.appendChild(tr);
     }
     document.getElementById('snippet').textContent = JSON.stringify(snippet(data.catalog), null, 2);
-    if (!usageLoaded) { await loadUsage(); await loadStats(); }
   } catch (e) { /* token dialog already handling 401 */ }
 }
 
@@ -456,7 +610,11 @@ function snippet(catalog) {
   };
 }
 
-function esc(s) { const d = document.createElement('div'); d.textContent = String(s); return d.innerHTML; }
+// Safe in element content and in double- or single-quoted attributes.
+function esc(s) {
+  return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
 
 let catalogCache = [];
 async function loadCatalog() {
@@ -474,22 +632,52 @@ async function saveCatalog() {
   if (res.ok) { document.getElementById('catalogMsg').textContent = 'saved'; loadState(); }
 }
 
-document.getElementById('flowBackend').addEventListener('change', () => {
-  document.getElementById('enterpriseWrap').style.display =
-    document.getElementById('flowBackend').value === 'copilot' ? 'block' : 'none';
-});
+function showBackendFields() {
+  const backend = document.getElementById('flowBackend').value;
+  document.getElementById('enterpriseWrap').style.display = backend === 'copilot' ? 'block' : 'none';
+  document.getElementById('apiKeyWrap').style.display = backend === 'opencode' ? 'block' : 'none';
+}
+document.getElementById('flowBackend').addEventListener('change', showBackendFields);
+
+// The account whose key the dialog replaces, or null when it adds an account.
+let replaceAccount = null;
 
 async function startFlow() {
+  replaceAccount = null;
+  document.getElementById('flowTitle').textContent = 'Add account';
+  document.getElementById('flowBackend').disabled = false;
   document.getElementById('flowIdle').style.display = 'block';
   document.getElementById('flowPending').style.display = 'none';
   document.getElementById('flowAwaitingCode').style.display = 'none';
   document.getElementById('flowDone').style.display = 'none';
   document.getElementById('flowFailed').style.display = 'none';
+  showBackendFields();
   document.getElementById('flowDialog').showModal();
+}
+
+async function submitApiKey(backend) {
+  const keyInput = document.getElementById('flowKey');
+  const key = keyInput.value.trim();
+  const label = document.getElementById('flowKeyLabel').value.trim();
+  if (!key || (!label && !replaceAccount)) { alert('Enter a label and the API key.'); return; }
+  const res = await api('/admin/api/accounts/api-key', { method: 'POST', body: JSON.stringify({
+    backend, key, label: label || null, replace_account: replaceAccount,
+  }) });
+  keyInput.value = '';
+  const data = await res.json().catch(() => ({}));
+  document.getElementById('flowIdle').style.display = 'none';
+  if (res.ok) {
+    document.getElementById('flowDone').style.display = 'block';
+  } else {
+    document.getElementById('flowError').textContent = data.message || data.error || ('HTTP ' + res.status);
+    document.getElementById('flowFailed').style.display = 'block';
+  }
+  loadState();
 }
 
 async function beginFlow() {
   const backend = document.getElementById('flowBackend').value;
+  if (backend === 'opencode') return submitApiKey(backend);
   const body = { backend };
   if (backend === 'copilot') {
     const ent = document.getElementById('flowEnterprise').value.trim();
@@ -553,13 +741,28 @@ function pollFlow(flowId) {
   }, 2000);
 }
 
-function closeFlow() { clearInterval(flowTimer); document.getElementById('flowDialog').close(); loadState(); }
+function closeFlow() {
+  clearInterval(flowTimer);
+  document.getElementById('flowKey').value = '';
+  document.getElementById('flowDialog').close();
+  loadState();
+}
 
 async function acct(id, action) {
   await api('/admin/api/accounts/' + id + '/' + action, { method: 'POST' });
   loadState();
 }
-async function relogin(id) {
+async function relogin(id, backend) {
+  if (backend === 'opencode') {
+    // An API-key account re-logs in by replacing its key.
+    await startFlow();
+    replaceAccount = id;
+    document.getElementById('flowTitle').textContent = 'Replace OpenCode Go key';
+    document.getElementById('flowBackend').value = 'opencode';
+    document.getElementById('flowBackend').disabled = true;
+    showBackendFields();
+    return;
+  }
   const res = await api('/admin/api/accounts/' + id + '/relogin', { method: 'POST' });
   if (res.ok) {
     const data = await res.json();
@@ -594,6 +797,53 @@ async function refreshCopilotCatalog() {
 function copySnippet() {
   navigator.clipboard.writeText(document.getElementById('snippet').textContent);
 }
+
+// However the dialog closes (Esc included), never leave a typed key in the form.
+document.getElementById('flowDialog').addEventListener('close', () => {
+  document.getElementById('flowKey').value = '';
+});
+
+// One floating tooltip for every [data-tip] element: shows at once on hover, and is never
+// clipped by a scrolling table.
+const tip = document.getElementById('tip');
+function placeTip(target) {
+  tip.textContent = target.getAttribute('data-tip');
+  tip.classList.add('show');
+  const r = target.getBoundingClientRect(), t = tip.getBoundingClientRect();
+  let left = Math.min(Math.max(8, r.left + r.width / 2 - t.width / 2), innerWidth - t.width - 8);
+  let top = r.top - t.height - 6;
+  if (top < 8) top = r.bottom + 6;
+  tip.style.left = left + 'px'; tip.style.top = top + 'px';
+}
+let pointer = null;
+document.addEventListener('mouseover', e => {
+  pointer = { x: e.clientX, y: e.clientY };
+  const target = e.target.closest && e.target.closest('[data-tip]');
+  if (target) placeTip(target); else tip.classList.remove('show');
+});
+document.addEventListener('mouseleave', () => { pointer = null; tip.classList.remove('show'); });
+// After the table re-renders, the hovered element is gone: show the tip of whatever is under
+// the pointer now, or hide it.
+function refreshTip() {
+  const under = pointer && document.elementFromPoint(pointer.x, pointer.y);
+  const target = under && under.closest('[data-tip]');
+  if (target) placeTip(target); else tip.classList.remove('show');
+}
+document.addEventListener('focusin', e => {
+  const target = e.target.closest && e.target.closest('[data-tip]');
+  if (target) placeTip(target);
+});
+document.addEventListener('focusout', () => tip.classList.remove('show'));
+addEventListener('scroll', () => tip.classList.remove('show'), true);
+
+// Collapsed sections query their data the first time they are opened.
+let statsLoaded = false;
+document.getElementById('statsCard').addEventListener('toggle', e => {
+  if (e.target.open && !statsLoaded) { statsLoaded = true; loadStats(); }
+});
+document.getElementById('usageCard').addEventListener('toggle', e => {
+  if (e.target.open && !usageLoaded) loadUsage();
+});
 
 if (!token()) document.getElementById('tokenDialog').showModal();
 loadState();

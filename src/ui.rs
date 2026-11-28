@@ -223,6 +223,13 @@ pub async fn start_flow(
         )
         .await
         .map_err(|e| e.to_string()),
+        BackendId::OpenCode => {
+            return (
+                StatusCode::BAD_REQUEST,
+                "OpenCode Go accounts are added with an API key: POST /admin/api/accounts/api-key",
+            )
+                .into_response();
+        }
     };
     match result {
         Ok(flow_id) => {
@@ -348,6 +355,13 @@ pub async fn relogin_account(
         )
         .await
         .map_err(|e| e.to_string()),
+        BackendId::OpenCode => {
+            return (
+                StatusCode::BAD_REQUEST,
+                "re-login an OpenCode Go account by replacing its key: POST /admin/api/accounts/api-key with replace_account",
+            )
+                .into_response();
+        }
     };
     match result {
         Ok(flow_id) => {
@@ -360,6 +374,180 @@ pub async fn relogin_account(
         )
             .into_response(),
     }
+}
+
+#[derive(Deserialize)]
+pub struct ApiKeyBody {
+    pub backend: String,
+    #[serde(default)]
+    pub label: Option<String>,
+    pub key: String,
+    /// Replace this account's key (re-login) instead of adding an account.
+    #[serde(default)]
+    pub replace_account: Option<String>,
+}
+
+fn key_error(status: StatusCode, error: &str, message: &str) -> Response {
+    (status, Json(json!({ "error": error, "message": message }))).into_response()
+}
+
+/// @cc [owner:ghuntley,label:security] api-key-onboarding
+/// `add_api_key` MUST accept only backends onboarded by API key (OpenCode), MUST validate the key
+/// against the upstream usage API before storing it (401/403 → 400 `key_rejected`, other failures
+/// → 502), MUST reject with 409 a key that another account of the backend already holds, and MUST
+/// never echo the key in a response or log. With `replace_account` it MUST replace that account's
+/// key and return it to Healthy; otherwise it MUST create an account labeled as given.
+/// Serializes API-key adds, so two concurrent requests cannot both pass the duplicate check.
+static API_KEY_ADD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+pub async fn add_api_key(
+    State(state): State<Arc<AppState>>,
+    body: Option<Json<ApiKeyBody>>,
+) -> Response {
+    let _serialized = API_KEY_ADD.lock().await;
+    let Some(Json(body)) = body else {
+        return key_error(StatusCode::BAD_REQUEST, "bad_request", "missing body");
+    };
+    if BackendId::parse(&body.backend) != Some(BackendId::OpenCode) {
+        return key_error(
+            StatusCode::BAD_REQUEST,
+            "unsupported_backend",
+            "only OpenCode Go accounts are added with an API key",
+        );
+    }
+    let key = body.key.trim().to_string();
+    if key.is_empty() || http::HeaderValue::from_str(&format!("Bearer {key}")).is_err() {
+        return key_error(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "the key is empty or malformed",
+        );
+    }
+    let label = body
+        .label
+        .as_deref()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_string);
+    let replacing = match &body.replace_account {
+        Some(id) => match state.store.get_account(id) {
+            Some(account) if account.backend == BackendId::OpenCode => Some(account),
+            Some(_) => {
+                return key_error(
+                    StatusCode::BAD_REQUEST,
+                    "unsupported_backend",
+                    "that account is not an OpenCode Go account",
+                );
+            }
+            None => return key_error(StatusCode::NOT_FOUND, "unknown_account", "unknown account"),
+        },
+        None => None,
+    };
+    if replacing.is_none() && label.is_none() {
+        return key_error(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "a label is required",
+        );
+    }
+    let duplicate = state.store.list_accounts().into_iter().any(|a| {
+        a.backend == BackendId::OpenCode
+            && a.refresh_token.as_deref() == Some(key.as_str())
+            && replacing.as_ref().is_none_or(|r| r.id != a.id)
+    });
+    if duplicate {
+        return key_error(
+            StatusCode::CONFLICT,
+            "duplicate_key",
+            "another account already holds this key",
+        );
+    }
+    let snapshot = match crate::opencode::fetch_usage(&state.client, &key).await {
+        Ok(snapshot) => snapshot,
+        Err(e) if e.rejected_key() => {
+            return key_error(
+                StatusCode::BAD_REQUEST,
+                "key_rejected",
+                "OpenCode rejected the key",
+            );
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "opencode.key_validation_failed");
+            return key_error(
+                StatusCode::BAD_GATEWAY,
+                "upstream_error",
+                &format!("could not validate the key: {e}"),
+            );
+        }
+    };
+    let account = match replacing {
+        Some(stale) => {
+            // Re-read after the validation call: the account may have changed meanwhile.
+            let Some(mut account) = state.store.get_account(&stale.id) else {
+                return key_error(StatusCode::NOT_FOUND, "unknown_account", "unknown account");
+            };
+            account.refresh_token = Some(key.clone());
+            // A new key heals a credential failure or a spent quota; an operator's disable
+            // (or the free-plan gate) stays.
+            if matches!(
+                account.status,
+                AccountStatus::AuthError | AccountStatus::Cooling
+            ) {
+                account.status = AccountStatus::Healthy;
+                account.reset_at = 0;
+            }
+            if let Some(label) = label {
+                account.label = label;
+            }
+            account.updated_at = now_ms();
+            account
+        }
+        None => {
+            let mut account =
+                crate::flows::new_account(BackendId::OpenCode, label.unwrap_or_default());
+            account.refresh_token = Some(key.clone());
+            account
+        }
+    };
+    let mut account = account;
+    // The validated usage already says whether the key is spent: cool it now rather than
+    // serving 429s until the next poll.
+    if let Some((status, until)) = snapshot.cooling_transition(&account, now_ms()) {
+        account.status = status;
+        account.reset_at = until;
+    }
+    state.store.upsert_account(&account);
+    {
+        let mut pool = state.pool.lock().unwrap();
+        pool.sync_account(account.clone());
+        pool.set_weekly_renewal(&account.id, snapshot.weekly.resets_at_ms);
+    }
+    state.observations.lock().unwrap().insert(
+        account.id.clone(),
+        crate::opencode::usage_view(&snapshot, account.plan.as_deref()),
+    );
+    let models = match crate::opencode::refresh_catalog(
+        &state.client,
+        &state.store,
+        &state.pool,
+        &key,
+    )
+    .await
+    {
+        Ok(count) => count.unwrap_or(0),
+        Err(e) => {
+            tracing::warn!(error = %e, "opencode.catalog_refresh_failed");
+            0
+        }
+    };
+    crate::logging::log_account_state(&account.id, Some(&account.label), "added", "api key stored");
+    Json(json!({
+        "account_id": account.id,
+        "label": account.label,
+        "backend": BackendId::OpenCode.as_str(),
+        "models": models,
+    }))
+    .into_response()
 }
 
 #[derive(Deserialize, Default)]

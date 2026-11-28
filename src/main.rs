@@ -1,7 +1,7 @@
 use underclass::provider::BackendMap;
 use underclass::{
-    claude, cli, codex, config, copilot, flows, logging, models, monitor, pool, proxy, stats_api,
-    store, tokens, top, ui,
+    claude, cli, codex, config, copilot, flows, logging, models, monitor, opencode, pool, proxy,
+    stats_api, store, tokens, top, ui,
 };
 
 use clap::{Parser, Subcommand};
@@ -19,6 +19,11 @@ const STATS_TICK: std::time::Duration = std::time::Duration::from_secs(900);
 /// How often the Claude Code accounts' own usage is polled: plan, quota windows, and banked
 /// reset credits.
 const CLAUDE_USAGE_POLL: std::time::Duration = std::time::Duration::from_secs(120);
+/// How often each Claude Code account's plan is read again from its profile. Plans change rarely
+/// (an upgrade, or a rename such as Max 20x to Ultra), so a slow tick is enough.
+const CLAUDE_PLAN_POLL: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
+/// How often each OpenCode Go key's usage meters are polled.
+const OPENCODE_USAGE_POLL: std::time::Duration = std::time::Duration::from_secs(120);
 
 #[derive(Parser)]
 #[command(
@@ -59,13 +64,22 @@ enum Command {
         #[clap(flatten)]
         args: underclass::stats_cli::StatsArgs,
     },
+    /// add an API-key account (OpenCode Go) via the running server; the key is read from stdin
+    /// or from the environment variable named by --from-env, never from the command line
+    AddKey {
+        #[clap(flatten)]
+        args: cli::AddKeyArgs,
+    },
 }
 
 fn main() {
     let cli = Cli::parse();
     if !matches!(
         cli.command,
-        Some(Command::Top { .. }) | Some(Command::Reset { .. }) | Some(Command::Stats { .. })
+        Some(Command::Top { .. })
+            | Some(Command::Reset { .. })
+            | Some(Command::Stats { .. })
+            | Some(Command::AddKey { .. })
     ) {
         logging::init(cli.log_format);
     }
@@ -93,6 +107,12 @@ fn main() {
         }
         Some(Command::Stats { args }) => {
             if let Err(e) = underclass::stats_cli::run(&args) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+        }
+        Some(Command::AddKey { args }) => {
+            if let Err(e) = cli::add_key(&args) {
                 eprintln!("error: {e}");
                 std::process::exit(1);
             }
@@ -178,6 +198,12 @@ async fn async_serve(bind_override: Option<String>) -> Result<(), Box<dyn std::e
             cooldown_ms: cfg.claude_cooldown_ms,
         }),
     );
+    backends.insert(
+        models::BackendId::OpenCode,
+        Arc::new(opencode::OpenCodeBackend {
+            cooldown_ms: cfg.opencode_cooldown_ms,
+        }),
+    );
     // The pool learns which surfaces each backend serves from the backends themselves.
     let surfaces: HashMap<models::BackendId, Vec<models::Surface>> = backends
         .iter()
@@ -185,7 +211,14 @@ async fn async_serve(bind_override: Option<String>) -> Result<(), Box<dyn std::e
         .collect();
     let backends = Arc::new(backends);
 
-    let core = pool::PoolCore::new(&store, surfaces);
+    let mut core = pool::PoolCore::new(&store, surfaces);
+    core.set_inflight_cap(cfg.inflight_cap);
+    core.set_yielding_backends(
+        backends
+            .iter()
+            .filter(|(_, backend)| backend.yields_shared_models())
+            .map(|(id, _)| *id),
+    );
     let pool = Arc::new(Mutex::new(core));
 
     let state = Arc::new(proxy::AppState {
@@ -252,13 +285,33 @@ async fn async_serve(bind_override: Option<String>) -> Result<(), Box<dyn std::e
 
     refresh_copilot_catalogs_on_boot(&state).await;
     refresh_claude_catalogs_on_boot(&state).await;
+    // After the other catalogs, so OpenCode's excludes every model they serve.
+    refresh_opencode_catalogs_on_boot(&state).await;
     refresh_identities_on_boot(&state).await;
+    {
+        let state = state.clone();
+        tokio::spawn(async move {
+            loop {
+                refresh_claude_plans(&state).await;
+                tokio::time::sleep(CLAUDE_PLAN_POLL).await;
+            }
+        });
+    }
     {
         let state = state.clone();
         tokio::spawn(async move {
             loop {
                 poll_claude_usage(&state).await;
                 tokio::time::sleep(CLAUDE_USAGE_POLL).await;
+            }
+        });
+    }
+    {
+        let state = state.clone();
+        tokio::spawn(async move {
+            loop {
+                poll_opencode_usage(&state).await;
+                tokio::time::sleep(OPENCODE_USAGE_POLL).await;
             }
         });
     }
@@ -343,6 +396,10 @@ async fn async_serve(bind_override: Option<String>) -> Result<(), Box<dyn std::e
         .route(
             "/admin/api/flows/{id}/code",
             axum::routing::post(ui::submit_flow_code),
+        )
+        .route(
+            "/admin/api/accounts/api-key",
+            axum::routing::post(ui::add_api_key),
         )
         .route(
             "/admin/api/accounts/{id}",
@@ -560,6 +617,7 @@ async fn poll_claude_usage(state: &Arc<proxy::AppState>) {
             .unwrap()
             .insert(account.id.clone(), claude::usage_view(&snapshot));
         let mut core = state.pool.lock().unwrap();
+        core.set_weekly_renewal(&account.id, snapshot.seven_day.resets_at_ms);
         let Some(mut current) = core.account(&account.id).cloned() else {
             continue;
         };
@@ -589,6 +647,126 @@ async fn poll_claude_usage(state: &Arc<proxy::AppState>) {
                 &format!("subscription usage reconciled until {until}"),
             );
         }
+    }
+}
+
+/// Refreshes the OpenCode Go catalog from the gateway's model list, minus every model another
+/// backend serves. One working key is enough: the catalog is the same for every Go key.
+async fn refresh_opencode_catalogs_on_boot(state: &Arc<proxy::AppState>) {
+    let keys: Vec<(models::Account, String)> = state
+        .store
+        .list_accounts()
+        .into_iter()
+        .filter(|a| a.backend == models::BackendId::OpenCode)
+        .filter(|a| a.status != models::AccountStatus::Disabled)
+        .filter_map(|a| a.refresh_token.clone().map(|key| (a, key)))
+        .collect();
+    for (account, key) in keys {
+        match opencode::refresh_catalog(&state.client, &state.store, &state.pool, &key).await {
+            Ok(Some(_)) => return,
+            Ok(None) => {}
+            Err(e) => logging::log_account_state(
+                &account.id,
+                Some(&account.label),
+                "catalog_refresh_failed",
+                &e.to_string(),
+            ),
+        }
+    }
+}
+
+/// Polls each OpenCode Go key's usage meters, stores them for the admin UI, records the weekly
+/// renewal for selection, and cools an account whose meter is limiting until it resets.
+///
+/// The usage API costs no model call, and a failed poll changes nothing: only a proxied request
+/// can mark the key rejected (ADR 0018).
+async fn poll_opencode_usage(state: &Arc<proxy::AppState>) {
+    let accounts: Vec<models::Account> = state
+        .store
+        .list_accounts()
+        .into_iter()
+        .filter(|a| a.backend == models::BackendId::OpenCode)
+        .filter(|a| a.status != models::AccountStatus::Disabled)
+        .collect();
+    for account in accounts {
+        let Some(key) = account.refresh_token.clone() else {
+            continue;
+        };
+        let snapshot = match opencode::fetch_usage(&state.client, &key).await {
+            Ok(snapshot) => snapshot,
+            Err(e) => {
+                logging::log_account_state(
+                    &account.id,
+                    Some(&account.label),
+                    "usage_poll_failed",
+                    &e.to_string(),
+                );
+                continue;
+            }
+        };
+        state.observations.lock().unwrap().insert(
+            account.id.clone(),
+            opencode::usage_view(&snapshot, account.plan.as_deref()),
+        );
+        let mut core = state.pool.lock().unwrap();
+        core.set_weekly_renewal(&account.id, snapshot.weekly.resets_at_ms);
+        let Some(current) = core.account(&account.id).cloned() else {
+            continue;
+        };
+        if let Some((status, until)) = snapshot.cooling_transition(&current, models::now_ms()) {
+            core.set_status(&account.id, status, until);
+            state
+                .store
+                .update_account_status(&account.id, status, until);
+            logging::log_account_state(
+                &account.id,
+                Some(&account.label),
+                if status == models::AccountStatus::Cooling {
+                    "cooling"
+                } else {
+                    "healthy"
+                },
+                &format!("subscription usage reconciled until {until}"),
+            );
+        }
+    }
+}
+
+/// Reads each Claude Code account's plan from its profile and stores it when it changed.
+///
+/// Writes only the plan column and resyncs the pool from the store, because `access_token` may
+/// have rotated the account's tokens since the list was read.
+async fn refresh_claude_plans(state: &Arc<proxy::AppState>) {
+    let accounts: Vec<models::Account> = state
+        .store
+        .list_accounts()
+        .into_iter()
+        .filter(|a| a.backend == models::BackendId::Claude)
+        .filter(|a| a.status != models::AccountStatus::Disabled)
+        .collect();
+    for account in accounts {
+        let Ok(token) = state.tokens.access_token(&account).await else {
+            continue;
+        };
+        let Ok(profile) = claude::fetch_profile(&state.client, &token).await else {
+            continue;
+        };
+        let Some(plan) = claude::plan_from_profile(&profile) else {
+            continue;
+        };
+        if account.plan.as_deref() == Some(plan.as_str()) {
+            continue;
+        }
+        state.store.update_plan(&account.id, &plan);
+        if let Some(updated) = state.store.get_account(&account.id) {
+            state.pool.lock().unwrap().sync_account(updated);
+        }
+        logging::log_account_state(
+            &account.id,
+            Some(&account.label),
+            "plan_refreshed",
+            &format!("subscription plan is {plan}"),
+        );
     }
 }
 
@@ -686,6 +864,8 @@ async fn refresh_identities_on_boot(state: &Arc<proxy::AppState>) {
                     Err(_) => None,
                 }
             }
+            // An API key carries no identity; the operator names the account when adding it.
+            models::BackendId::OpenCode => None,
         };
         let Some(identity) = identity else {
             continue;

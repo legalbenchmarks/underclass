@@ -6,6 +6,7 @@ pub enum BackendId {
     Codex,
     Copilot,
     Claude,
+    OpenCode,
 }
 
 impl BackendId {
@@ -14,6 +15,7 @@ impl BackendId {
             BackendId::Codex => "codex",
             BackendId::Copilot => "copilot",
             BackendId::Claude => "claude",
+            BackendId::OpenCode => "opencode",
         }
     }
 
@@ -22,12 +24,20 @@ impl BackendId {
             "codex" => Some(BackendId::Codex),
             "copilot" => Some(BackendId::Copilot),
             "claude" => Some(BackendId::Claude),
+            "opencode" => Some(BackendId::OpenCode),
             _ => None,
         }
     }
 
-    pub fn all() -> [BackendId; 3] {
-        [BackendId::Codex, BackendId::Copilot, BackendId::Claude]
+    /// Every backend, in the stable order the pool uses for its fallback: an unknown model goes
+    /// to the first backend that declares the surface, so OpenCode stays last.
+    pub fn all() -> [BackendId; 4] {
+        [
+            BackendId::Codex,
+            BackendId::Copilot,
+            BackendId::Claude,
+            BackendId::OpenCode,
+        ]
     }
 }
 

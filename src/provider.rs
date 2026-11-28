@@ -31,6 +31,13 @@ pub trait Backend: Send + Sync {
 
     fn prepare_body(&self, _body: &mut Value) {}
 
+    /// Whether this backend steps aside for a model that another backend also serves. A
+    /// gateway with a broad catalog (OpenCode Go) yields, so it never takes traffic meant for a
+    /// first-party subscription, even when the catalogs overlap after a later refresh or edit.
+    fn yields_shared_models(&self) -> bool {
+        false
+    }
+
     fn auto_stream_usage(&self, _path: &str, _body: &mut Value) -> bool {
         false
     }
@@ -88,6 +95,13 @@ pub trait Backend: Send + Sync {
     /// Optional per-model backoff after a transient response. This leaves account health intact
     /// and MUST NOT derive its deadline from subscription quota resets.
     fn transient_backoff_until_ms(&self, _headers: &HeaderMap, _now_ms: i64) -> Option<i64> {
+        None
+    }
+
+    /// The subscription plan a response body's `usage` object reveals, for backends whose
+    /// upstream reports it there. The proxy stores a changed plan on the account; it makes no
+    /// extra call to learn it.
+    fn plan_from_usage(&self, _usage: &Value) -> Option<String> {
         None
     }
 

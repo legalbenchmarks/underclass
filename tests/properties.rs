@@ -1189,3 +1189,139 @@ fn test_refresh_failures_strand_only_rejected_credentials(tc: TestCase) {
         Outcome::AuthFailed
     );
 }
+
+/// Placement never picks a full account while one with room exists, and among accounts with
+/// room it never picks one whose known weekly renewal is later than another's.
+#[hegel::test]
+fn test_placement_prefers_room_then_soonest_renewal(tc: TestCase) {
+    let account_count: usize = tc.draw(gs::integers::<usize>().min_value(1).max_value(6));
+    let cap: u32 = tc.draw(gs::integers::<u32>().min_value(1).max_value(4));
+    let mut built = build(1, account_count);
+    built.core.set_inflight_cap(cap);
+    let mut inflight = HashMap::new();
+    let mut renewals = HashMap::new();
+    for id in &built.accounts {
+        let n: u32 = tc.draw(gs::integers::<u32>().min_value(0).max_value(6));
+        for _ in 0..n {
+            built.core.acquire(id);
+        }
+        inflight.insert(id.clone(), n);
+        let renewal: Option<i64> = tc.draw(gs::optional(
+            gs::integers::<i64>().min_value(1).max_value(1_000_000),
+        ));
+        built.core.set_weekly_renewal(id, renewal);
+        renewals.insert(id.clone(), renewal);
+    }
+    let chosen = built
+        .core
+        .select(0, None, "gpt-5.5", Surface::OpenAI)
+        .unwrap()
+        .account_id;
+    let has_room = |id: &String| inflight[id] < cap;
+    if built.accounts.iter().any(has_room) {
+        assert!(
+            has_room(&chosen),
+            "picked a full account while another had room"
+        );
+        // A renewal at or before `now` (0 here) never happens: generated renewals are >= 1.
+        let chosen_renewal = renewals[&chosen].unwrap_or(i64::MAX);
+        for id in built.accounts.iter().filter(|id| has_room(id)) {
+            assert!(renewals[id].unwrap_or(i64::MAX) >= chosen_renewal);
+        }
+    } else {
+        let min = built.accounts.iter().map(|id| inflight[id]).min().unwrap();
+        assert_eq!(inflight[&chosen], min);
+    }
+}
+
+/// Outbound headers of one OpenCode request.
+fn opencode_headers(client: &http::HeaderMap, sticky: Option<&str>) -> http::HeaderMap {
+    use underclass::provider::Backend;
+    let backend = underclass::opencode::OpenCodeBackend { cooldown_ms: 1_000 };
+    let mut out = http::HeaderMap::new();
+    backend.inject_headers(
+        &account("go", BackendId::OpenCode),
+        "sk-fixture",
+        sticky,
+        &serde_json::json!({}),
+        client,
+        &mut out,
+    );
+    out
+}
+
+#[hegel::test]
+fn test_opencode_session_header_is_always_present_and_stable_per_sticky_key(tc: TestCase) {
+    use underclass::opencode::SESSION_HEADER;
+    let sticky: Option<String> = tc.draw(gs::optional(gs::text().max_size(80)));
+    let client_session: Option<String> = tc.draw(gs::optional(gs::text().max_size(80)));
+    let mut client = http::HeaderMap::new();
+    let header_safe =
+        |s: &str| !s.trim().is_empty() && s.is_ascii() && http::HeaderValue::from_str(s).is_ok();
+    if let Some(value) = client_session
+        .as_deref()
+        .and_then(|s| http::HeaderValue::from_bytes(s.as_bytes()).ok())
+    {
+        client.insert(SESSION_HEADER, value);
+    }
+    let usable_client = client_session.as_deref().filter(|s| header_safe(s));
+    let first = opencode_headers(&client, sticky.as_deref());
+    let second = opencode_headers(&client, sticky.as_deref());
+    let session = first
+        .get(SESSION_HEADER)
+        .expect("session header always sent");
+    assert!(!session.to_str().unwrap().trim().is_empty());
+    let usable_sticky = sticky.as_deref().filter(|s| header_safe(s.trim()));
+    match (usable_client, usable_sticky) {
+        (Some(s), _) => assert_eq!(session.to_str().unwrap(), s.trim()),
+        (None, Some(s)) => {
+            assert_eq!(session.to_str().unwrap(), s.trim());
+            assert_eq!(first.get(SESSION_HEADER), second.get(SESSION_HEADER));
+        }
+        (None, None) => assert_ne!(first.get(SESSION_HEADER), second.get(SESSION_HEADER)),
+    }
+}
+
+#[hegel::test]
+fn test_opencode_usage_never_shortens_cooling_or_heals_auth(tc: TestCase) {
+    use underclass::opencode::{Meter, UsageSnapshot};
+    let meter = |tc: &TestCase| Meter {
+        status: Some(
+            if tc.draw(gs::booleans()) {
+                "ok"
+            } else {
+                "rate-limited"
+            }
+            .to_string(),
+        ),
+        percent: Some(f64::from(tc.draw(gs::integers::<u8>().max_value(120)))),
+        resets_at_ms: Some(tc.draw(gs::integers::<i64>().min_value(1).max_value(1_000_000))),
+    };
+    let snapshot = UsageSnapshot {
+        rolling: meter(&tc),
+        weekly: meter(&tc),
+        monthly: meter(&tc),
+        observed_at_ms: 0,
+    };
+    let now = tc.draw(gs::integers::<i64>().min_value(0).max_value(500_000));
+    let current = tc.draw(gs::integers::<i64>().min_value(0).max_value(1_000_000));
+    let mut a = account("go", BackendId::OpenCode);
+    a.reset_at = current;
+    for status in [AccountStatus::AuthError, AccountStatus::Disabled] {
+        a.status = status;
+        assert_eq!(snapshot.cooling_transition(&a, now), None);
+    }
+    a.status = AccountStatus::Cooling;
+    match snapshot.cooling_transition(&a, now) {
+        Some((AccountStatus::Cooling, until)) => assert!(until > current && until > now),
+        Some((AccountStatus::Healthy, 0)) => {
+            assert!(
+                snapshot
+                    .exhausted_reset_ms()
+                    .is_none_or(|until| until <= now)
+            );
+        }
+        None => {}
+        other => panic!("unexpected transition {other:?}"),
+    }
+}

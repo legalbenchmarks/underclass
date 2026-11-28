@@ -1,6 +1,6 @@
 # underclass
 
-**A local proxy that pools multiple ChatGPT/Codex, GitHub Copilot, and Claude Code subscriptions behind one endpoint.**
+**A local proxy that pools multiple ChatGPT/Codex, GitHub Copilot, Claude Code, and OpenCode Go subscriptions behind one endpoint.**
 
 ```
                        ┌────────────────────────────────────┐
@@ -49,7 +49,7 @@ never writes them to diagnostics. Open the web UI and paste the value supplied a
 
 1. Open the web UI and paste the configured admin token.
 2. Click **Add account** → pick *ChatGPT / Codex*, *GitHub Copilot*, or *Claude Code (Anthropic)* → follow the flow. The account is labeled automatically with the account's email or username.
-3. Repeat for every subscription you want in the pool.
+3. Repeat for every subscription you want in the pool. OpenCode Go keys are added by API key: see [Adding an OpenCode Go key](#adding-an-opencode-go-key).
 4. Point opencode at the pool:
 
 ```sh
@@ -68,6 +68,27 @@ export CLAUDE_CODE_OAUTH_TOKEN=<the underclass proxy key>
 
 `CLAUDE_CODE_OAUTH_TOKEN` is what the official client uses when an auth-injecting proxy sits in front of it: the client keeps its Claude Code request shape and sends the proxy key as its bearer token, and underclass replaces that with the pooled subscription credential.
 
+### Adding an OpenCode Go key
+
+OpenCode Go (Go or Go Plus) is an OpenAI-compatible gateway reached with an API key. Add a key in
+the web UI (**Add account** → *OpenCode Go (API key)*, a label and the key), or from a shell
+against the running server:
+
+```sh
+underclass add-key --label "team go plus" --from-env OPENCODE_API_KEY
+# or type or pipe the key on stdin:
+underclass add-key --label "team go plus"
+```
+
+The key is never taken from the command line. underclass checks it against OpenCode's usage API
+before it stores it, refuses a key another account already holds, and fetches the Go model
+catalog, leaving out embedding models, every model another backend already serves, and the
+`gpt-`/`claude-` families, which stay with their own subscriptions. The
+Accounts table shows the rolling 5-hour meter as **5h** and the weekly meter as **1 week**, with
+the monthly meter in the week cell's tooltip. To replace the key of an account (re-login), use the
+account's **Replace key** button (shown when OpenCode rejects the key) or `underclass add-key --replace <label-or-id>`. See
+[ADR 0028](docs/adr/0028-opencode-go-backend.md).
+
 ## How routing works
 
 - **Sticky sessions.** Requests carrying `prompt_cache_key` / `promptCacheKey` (opencode sends the session ID when configured with `setCacheKey: true`) always land on the same subscription. Bindings live for 24h, survive restarts, and rebind preferentially within the same backend when an account cools.
@@ -77,7 +98,7 @@ export CLAUDE_CODE_OAUTH_TOKEN=<the underclass proxy key>
 - **Token accounting.** Each upstream attempt is recorded in SQLite with its model, account, prompt cache key, and reported input/output tokens. Missing counts remain marked unknown. The admin page shows current-month totals and filters; historical rows remain queryable after account removal.
 - **Stream outcomes and statistics.** A 2xx stream can still fail upstream (e.g. `response.failed` with `server_is_overloaded`, which Codex shows as "Selected model is at capacity"). underclass records how every body ended (`completed`, `failed`, `incomplete`, `truncated`, `upstream_error`, `client_closed`), the sanitized error code, and the attempt duration. It logs `stream.finished` at warn for failures, and records capacity, policy (`cyber_policy`), quota, and saturation events. `underclass stats` and the admin page's Statistics panel report requests, sessions, tokens, peak and mean concurrency, outcomes, and events over up to two years. See [ADR 0021](docs/adr/0021-stream-outcome-and-capacity-statistics.md).
 - **Fail fast.** If every account eligible for the requested model is cooling, the proxy answers `429` + `Retry-After` = earliest reset. No queuing.
-- **Flat pool.** Codex and Copilot accounts compete by least-in-flight, filtered by per-backend model catalogs. Unknown model IDs pass through to Codex so new models work without proxy changes.
+- **Flat pool.** Accounts compete in one pool, filtered by per-backend model catalogs: accounts below the in-flight cap first, then the soonest weekly renewal, then the fewest in flight (ADR 0027). Unknown model IDs pass through to Codex so new models work without proxy changes.
 - **Two surfaces, one pool.** `/v1/responses` and `/v1/chat/completions` speak OpenAI; `/v1/messages` speaks the Anthropic Messages API. A request is only ever routed to a backend that serves its surface, so an Anthropic request never lands on a Codex account and the other way round. See [ADR 0024](docs/adr/0024-surface-partitioned-routing.md).
 - **Claude Code subscriptions.** The Anthropic surface serves the official Claude Code client only: the request must carry `x-app: cli`, a `claude-cli/` user agent, the `claude-code-20250219` beta, and a Claude Code identity block, and underclass forwards the client's headers and body verbatim, swapping only the credential. Anthropic's subscription quota is window-based (5-hour session, 7-day weekly, and a weekly window scoped to one model family), and underclass reads all of them from the account's own usage API, so an exhausted account leaves rotation exactly when its window resets — and a limit that only affects one model family leaves that account serving its other models. The admin Accounts table shows shared **5h** and **1 week** columns with percent remaining and each window’s own renewal countdown for Claude and Codex (unavailable windows show `—`), alongside the plan and banked reset credits; **Use reset** redeems exactly one of those credits when you ask for it (never automatically, because a credit is your own subscription). See [ADR 0023](docs/adr/0023-claude-code-subscription-backend.md).
 - **Failover only before output.** A stream that fails with an upstream capacity error before any output is retried on another account. Once output starts — or, on the Anthropic surface, once the upstream has accepted the request — upstream errors pass through, so half-finished turns are never re-sent silently.
@@ -96,9 +117,11 @@ Optional `~/.config/underclass/config.toml`:
 | `codex_cooldown_secs` | `1800` | cooling window when upstream omits `retry-after` |
 | `copilot_cooldown_secs` | `1800` | same, for Copilot |
 | `claude_cooldown_secs` | `1800` | same, for Claude Code accounts |
+| `opencode_cooldown_secs` | `1800` | same, for OpenCode Go keys (the usage poll then moves it to the meters' reset) |
 | `stats_retention_days` | `730` | how long usage rows, upstream events, and daily stats rollups are kept |
+| `inflight_cap` | `24` | requests in flight at which an account counts as full; new sessions and sticky overflow go to another account (ADR 0027) |
 
-Environment overrides: `UNDERCLASS_BIND`, `UNDERCLASS_PROXY_KEY`, `UNDERCLASS_UI_TOKEN`, `UNDERCLASS_MONITOR_SOCKET` (local socket path), `UNDERCLASS_STATS_RETENTION_DAYS`. For testing against a mock upstream: `UNDERCLASS_CODEX_UPSTREAM`, `UNDERCLASS_COPILOT_UPSTREAM`, `UNDERCLASS_CLAUDE_UPSTREAM` (default to the real endpoints).
+Environment overrides: `UNDERCLASS_BIND`, `UNDERCLASS_PROXY_KEY`, `UNDERCLASS_UI_TOKEN`, `UNDERCLASS_MONITOR_SOCKET` (local socket path), `UNDERCLASS_STATS_RETENTION_DAYS`, `UNDERCLASS_INFLIGHT_CAP`. For testing against a mock upstream: `UNDERCLASS_CODEX_UPSTREAM`, `UNDERCLASS_COPILOT_UPSTREAM`, `UNDERCLASS_CLAUDE_UPSTREAM`, `UNDERCLASS_OPENCODE_UPSTREAM`, `UNDERCLASS_OPENCODE_USAGE_URL` (default to the real endpoints).
 
 State (credentials, sticky bindings, model catalog, minted keys) lives in `~/.local/share/underclass/pool.db`. Delete it to start fresh.
 
@@ -109,6 +132,7 @@ underclass serve [--bind ADDR]
 underclass top [--url HTTP_OR_HTTPS_ORIGIN]
 underclass stats [--since 24h|7d|90d|2y] [--bucket minute|hour|day] [--by total|model|account] [--json] [--url ORIGIN]
 underclass stats import-codex [--dir DIR]... [--dry-run] [--url ORIGIN]
+underclass add-key --label NAME [--replace ACCOUNT] [--from-env VAR] [--url ORIGIN]
 underclass connect [--base-url URL] [--api-key KEY] [--model MODEL]
                    [--project] [--no-default-model] [--dry-run] [--remove]
 ```
