@@ -112,13 +112,13 @@ test('Plans show their current name with the list price on hover', () => {
   assert.equal(context.formatPlan({ backend: 'claude' }), '—');
 });
 
-test('Model-scoped weekly windows show model, percent left and renewal; absent stays unknown', () => {
+test('Model-scoped weekly windows show model, percent left and renewal; absent is empty', () => {
   const now = Date.UTC(2026, 10, 28, 0, 0);
   const account = { backend: 'claude', observation: { scoped: [
     { model: 'Fable', utilization: 0.4, resets_at_ms: now + 3 * 86400000 },
   ] } };
-  assert.equal(context.formatScoped(account, now), 'Fable: 60% left<br><span class="muted">Renews in 3d 0h</span>');
-  assert.equal(context.formatScoped({ backend: 'codex' }, now), '—');
+  assert.equal(context.formatScoped(account, now), 'Fable week: 60% left, renews in 3d 0h');
+  assert.equal(context.formatScoped({ backend: 'codex' }, now), '');
   assert.equal(context.formatResets({ backend: 'claude', observation: { reset_credits: null } }), '—');
   assert.equal(context.formatResets({ backend: 'claude', observation: { reset_credits: 2 } }), '2 available');
 });

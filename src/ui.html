@@ -60,6 +60,8 @@
   .toolbar label input, label.inline input { width: auto; }
   .plan { border-bottom: 1px dotted #8b949e; cursor: help; text-transform: capitalize; }
   .backend { color: #8b949e; }
+  .plan-hint { cursor: help; }
+  .plan-hint::after { content: ' ⓘ'; color: #8b949e; font-size: 0.75rem; }
   .bad { color: #f85149; }
   .strip { display: flex; align-items: flex-end; gap: 1px; height: 80px; margin: 10px 0 4px; border-bottom: 1px solid #30363d; }
   .strip > div { flex: 1 1 0; display: flex; flex-direction: column-reverse; min-width: 1px; height: 100%; }
@@ -85,7 +87,7 @@
     </div>
     <div class="table-wrap">
     <table id="accounts">
-      <thead><tr><th>backend</th><th>label</th><th>plan</th><th>status</th><th title="requests in flight">in-flight</th><th title="sticky sessions">sticky</th><th>5h</th><th>1 week</th><th title="weekly windows that apply to one model, such as Fable">model week</th><th>banked resets</th><th></th></tr></thead>
+      <thead><tr><th>backend</th><th>label</th><th>plan</th><th>status</th><th title="requests in flight / sticky sessions">in-flight / sticky</th><th>5h</th><th>1 week</th><th>banked resets</th><th></th></tr></thead>
       <tbody></tbody>
     </table>
     </div>
@@ -323,17 +325,24 @@ function formatPlan(a) {
 }
 
 // @cc [owner:ghuntley,label:ui] account-scoped-windows
-// Model-scoped weekly windows MUST show the model, percent remaining and renewal; accounts
-// without them MUST show unknown rather than unused quota.
+// Model-scoped weekly windows MUST show the model, percent remaining and renewal, one line
+// each; accounts without them MUST yield an empty string rather than imply unused quota.
 function formatScoped(account, now = Date.now()) {
   const scoped = account.observation?.scoped;
-  if (!Array.isArray(scoped) || scoped.length === 0) return '—';
+  if (!Array.isArray(scoped) || scoped.length === 0) return '';
   return scoped.map(w => {
     const left = typeof w.utilization === 'number'
       ? Math.round(Math.max(0, Math.min(100, 100 - w.utilization * 100))) + '% left'
       : 'unknown';
-    return `${esc(w.model)}: ${left}<br><span class="muted">${formatRenewal(w.resets_at_ms, now)}</span>`;
-  }).join('<br>');
+    return `${w.model} week: ${left}, ${formatRenewal(w.resets_at_ms, now).toLowerCase()}`;
+  }).join('\n');
+}
+
+// The weekly cell; model-scoped windows (such as Fable) show in its tooltip.
+function weekCell(a) {
+  const scoped = formatScoped(a);
+  const attrs = scoped ? ` class="nowrap plan-hint" title="${esc(scoped)}"` : ' class="nowrap"';
+  return `<td${attrs}>${formatRemaining(a, 604800)}</td>`;
 }
 
 function formatResets(a) {
@@ -374,10 +383,9 @@ async function loadState() {
       tr.innerHTML = `<td class="backend">${esc(a.backend)}</td><td>${esc(a.label)}</td>
         <td class="nowrap">${formatPlan(a)}</td>
         <td><span class="badge ${a.status}">${esc(String(a.status).replace('_', ' '))}</span></td>
-        <td>${a.inflight}</td><td>${a.sticky_sessions}</td>
+        <td class="nowrap">${a.inflight} / ${a.sticky_sessions}</td>
         <td class="nowrap">${formatRemaining(a, 18000)}</td>
-        <td class="nowrap">${formatRemaining(a, 604800)}</td>
-        <td class="nowrap">${formatScoped(a)}</td>
+        ${weekCell(a)}
         <td class="nowrap">${formatResets(a)}</td>
         <td><div class="actions">
           ${a.status === 'auth_error' ? iconButton('relogin', 'Re-login', `relogin('${a.id}')`, 'primary') : ''}
