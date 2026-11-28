@@ -40,6 +40,34 @@ pub struct ResetArgs {
     pub url: Option<String>,
 }
 
+#[derive(Parser, Debug)]
+pub struct AddKeyArgs {
+    #[arg(
+        long,
+        default_value = "opencode",
+        help = "backend of the key (only opencode)"
+    )]
+    pub backend: String,
+    #[arg(
+        long,
+        help = "account label shown in the pool (required for a new account)"
+    )]
+    pub label: Option<String>,
+    #[arg(
+        long,
+        help = "replace the key of this account (label, id, or unique id prefix) instead of adding one"
+    )]
+    pub replace: Option<String>,
+    #[arg(
+        long,
+        value_name = "VAR",
+        help = "read the key from this environment variable instead of stdin"
+    )]
+    pub from_env: Option<String>,
+    #[arg(long, help = "server URL (requires UNDERCLASS_UI_TOKEN)")]
+    pub url: Option<String>,
+}
+
 /// One row of the admin state's account list, as much as the CLI needs to pick a target.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AccountRef {
@@ -174,6 +202,104 @@ pub fn reset(args: &ResetArgs) -> Result<(), String> {
             account.label,
             status.as_u16()
         ))
+    }
+}
+
+/// @cc [owner:ghuntley,label:security] add-key-never-from-argv
+/// `read_key` MUST take the key from the environment variable named by `--from-env`, or else
+/// from the first line of `input` (stdin); it MUST trim it and fail on an empty key. Keys MUST
+/// NOT be accepted as a command-line value, where they would leak into shell history and `ps`.
+pub fn read_key(
+    from_env: Option<&str>,
+    input: &mut dyn std::io::BufRead,
+) -> Result<String, String> {
+    let key = match from_env {
+        Some(var) => {
+            std::env::var(var).map_err(|_| format!("environment variable {var} is not set"))?
+        }
+        None => {
+            let mut line = String::new();
+            input
+                .read_line(&mut line)
+                .map_err(|e| format!("cannot read the key from stdin: {e}"))?;
+            line
+        }
+    };
+    let key = key.trim().to_string();
+    if key.is_empty() {
+        return Err("the key is empty".into());
+    }
+    Ok(key)
+}
+
+/// @cc [owner:ghuntley,label:cli] add-key-via-admin-api
+/// `add_key` MUST act only through the running server's authenticated admin API (POST
+/// `/admin/api/accounts/api-key`), MUST NOT print the key, and MUST surface the server's
+/// `message` on a non-2xx response.
+pub fn add_key(args: &AddKeyArgs) -> Result<(), String> {
+    let config = crate::config::Config::load();
+    let (url, token) = crate::top::admin_http_target(&config, args.url.clone())?;
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(60))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| format!("http client: {e}"))?;
+    let replace = match &args.replace {
+        Some(selector) => {
+            let state: Value = client
+                .get(format!("{url}/admin/api/state"))
+                .bearer_auth(&token)
+                .send()
+                .map_err(|e| format!("cannot reach {url}: {e}"))?
+                .error_for_status()
+                .map_err(|e| format!("admin state request failed: {e}"))?
+                .json()
+                .map_err(|e| format!("admin state response: {e}"))?;
+            let accounts = account_refs(&state);
+            Some(match_account(&accounts, selector)?.id.clone())
+        }
+        None => None,
+    };
+    if replace.is_none() && args.label.as_deref().is_none_or(|l| l.trim().is_empty()) {
+        return Err("--label is required when adding a new account".into());
+    }
+    if args.from_env.is_none() {
+        eprintln!("reading the key from stdin…");
+    }
+    let key = read_key(args.from_env.as_deref(), &mut std::io::stdin().lock())?;
+    let response = client
+        .post(format!("{url}/admin/api/accounts/api-key"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({
+            "backend": args.backend,
+            "label": args.label,
+            "key": key,
+            "replace_account": replace,
+        }))
+        .send()
+        .map_err(|e| format!("add key request failed: {e}"))?;
+    let status = response.status();
+    let body: Value = response.json().unwrap_or(Value::Null);
+    if status.is_success() {
+        println!(
+            "{}: {} ({} account {}, {} model(s) in the catalog)",
+            body["label"].as_str().unwrap_or("account"),
+            if replace.is_some() {
+                "key replaced"
+            } else {
+                "added"
+            },
+            args.backend,
+            body["account_id"].as_str().unwrap_or("?"),
+            body["models"].as_u64().unwrap_or(0),
+        );
+        Ok(())
+    } else {
+        let message = body["message"]
+            .as_str()
+            .or_else(|| body["error"].as_str())
+            .unwrap_or("request failed");
+        Err(format!("{message} (HTTP {})", status.as_u16()))
     }
 }
 
@@ -392,12 +518,17 @@ pub fn connect(args: &ConnectArgs, underclass_store: &crate::store::Store) -> Re
 
     let api_key = resolve_api_key(args, underclass_store)?;
     let models = underclass_store.catalog(crate::models::BackendId::Codex);
-    let copilot_models = underclass_store.catalog(crate::models::BackendId::Copilot);
     let mut all_models = models;
-    let seen: std::collections::HashSet<String> = all_models.iter().map(|m| m.id.clone()).collect();
-    for m in copilot_models {
-        if !seen.contains(&m.id) {
-            all_models.push(m);
+    let mut seen: std::collections::HashSet<String> =
+        all_models.iter().map(|m| m.id.clone()).collect();
+    for backend in [
+        crate::models::BackendId::Copilot,
+        crate::models::BackendId::OpenCode,
+    ] {
+        for m in underclass_store.catalog(backend) {
+            if seen.insert(m.id.clone()) {
+                all_models.push(m);
+            }
         }
     }
     if all_models.is_empty() {
@@ -768,5 +899,29 @@ mod reset_tests {
         assert_eq!(refs.len(), 2);
         assert_eq!(refs[1].backend, "");
         assert!(account_refs(&serde_json::json!({})).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod add_key_tests {
+    use super::read_key;
+
+    #[test]
+    fn key_is_read_from_stdin_trimmed_and_never_empty() {
+        let mut input = std::io::Cursor::new(b"  sk-stdin-key  \nsecond line\n".to_vec());
+        assert_eq!(read_key(None, &mut input).unwrap(), "sk-stdin-key");
+        let mut empty = std::io::Cursor::new(b"\n".to_vec());
+        assert!(read_key(None, &mut empty).is_err());
+    }
+
+    #[test]
+    fn key_is_read_from_the_named_environment_variable() {
+        let var = "UNDERCLASS_TEST_ADD_KEY_SOURCE";
+        // SAFETY: the variable name is unique to this test, so no other thread reads it.
+        unsafe { std::env::set_var(var, "sk-env-key\n") };
+        let mut unused = std::io::Cursor::new(b"ignored\n".to_vec());
+        assert_eq!(read_key(Some(var), &mut unused).unwrap(), "sk-env-key");
+        unsafe { std::env::remove_var(var) };
+        assert!(read_key(Some(var), &mut unused).is_err());
     }
 }

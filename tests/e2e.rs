@@ -10,6 +10,7 @@ use underclass::flows::FlowRegistry;
 use underclass::models::{
     Account, AccountStatus, BackendId, ModelInfo, RequestLogEntry, Surface, now_ms,
 };
+use underclass::opencode::OpenCodeBackend;
 use underclass::pool::PoolCore;
 use underclass::provider::BackendMap;
 use underclass::proxy::AppState;
@@ -28,6 +29,8 @@ struct MockState {
     forbidden: std::collections::HashMap<String, u32>,
     /// Every refresh-grant body the mock Claude token endpoint received.
     refresh_requests: Vec<serde_json::Value>,
+    /// `(x-opencode-session, user-agent)` of every request carrying an OpenCode key.
+    opencode_requests: Vec<(Option<String>, Option<String>)>,
 }
 
 /// The mock Claude OAuth token endpoint. The refresh token's prefix picks the issuer's answer:
@@ -91,6 +94,33 @@ async fn mock_responses(
 
     if uri.path() == "/v1/oauth/token" {
         return mock_token_endpoint(&state, &body).await;
+    }
+
+    // The mock OpenCode Go gateway: keys start with `oc-`.
+    if bearer.starts_with("oc-") {
+        let header = |name: &str| {
+            headers
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string)
+        };
+        let session = header("x-opencode-session");
+        state
+            .lock()
+            .unwrap()
+            .opencode_requests
+            .push((session.clone(), header("user-agent")));
+        let json = |status: u16, body: String| {
+            axum::response::Response::builder()
+                .status(status)
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap()
+        };
+        if session.is_none() || body.contains("oc-bad-request") {
+            return json(400, r#"{"type":"error","error":{"type":"MissingSessionID","message":"missing session"}}"#.into());
+        }
+        return json(200, r#"{"choices":[{"message":{"content":"hi"}}],"usage":{"prompt_tokens":7,"completion_tokens":2,"opencode":{"billing_source":"go-plus"}}}"#.into());
     }
 
     if bearer.starts_with("bad-") {
@@ -401,6 +431,7 @@ fn mock_upstream() -> &'static Arc<Mutex<MockState>> {
             std::env::set_var("UNDERCLASS_CODEX_UPSTREAM", format!("http://{addr}"));
             std::env::set_var("UNDERCLASS_COPILOT_UPSTREAM", format!("http://{addr}"));
             std::env::set_var("UNDERCLASS_CLAUDE_UPSTREAM", format!("http://{addr}"));
+            std::env::set_var("UNDERCLASS_OPENCODE_UPSTREAM", format!("http://{addr}"));
             std::env::set_var(
                 "UNDERCLASS_CLAUDE_TOKEN_URL",
                 format!("http://{addr}/v1/oauth/token"),
@@ -483,6 +514,10 @@ async fn spawn_app(
     backends.insert(BackendId::Codex, Arc::new(CodexBackend { cooldown_ms }));
     backends.insert(BackendId::Copilot, Arc::new(CopilotBackend { cooldown_ms }));
     backends.insert(BackendId::Claude, Arc::new(ClaudeBackend { cooldown_ms }));
+    backends.insert(
+        BackendId::OpenCode,
+        Arc::new(OpenCodeBackend { cooldown_ms }),
+    );
     let core = PoolCore::new(&store, backend_surfaces(&backends));
     let pool = Arc::new(Mutex::new(core));
     let logs: Arc<Mutex<VecDeque<RequestLogEntry>>> = Arc::new(Mutex::new(VecDeque::new()));
@@ -1743,4 +1778,70 @@ async fn e2e_unauthorized_retries_same_account_with_refreshed_token() {
     assert_eq!(status, 200, "body: {body}");
     assert_eq!(body["account"], "claude-fresh-refresh-ok-401");
     assert_eq!(refreshes_of(mock, "refresh-ok-401").len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn e2e_opencode_sends_a_session_learns_the_plan_and_never_cools_on_400() {
+    let mock = mock_upstream();
+    let store = Arc::new(Store::in_memory().unwrap());
+    store.set_catalog(BackendId::OpenCode, &[model("glm-oc")]);
+    let mut go = account("acc-oc", BackendId::OpenCode, "unused-access");
+    go.refresh_token = Some("oc-key-1".into());
+    store.upsert_account(&go);
+    let (base, _logs) = spawn_app(store.clone(), 60_000).await;
+    let http = reqwest::Client::new();
+    let post = |body: serde_json::Value| {
+        http.post(format!("{base}/v1/chat/completions"))
+            .header("Authorization", "Bearer test-key")
+            .json(&body)
+            .send()
+    };
+
+    let ok =
+        post(serde_json::json!({"model": "glm-oc", "messages": [], "prompt_cache_key": "sess-oc"}))
+            .await
+            .unwrap();
+    assert_eq!(ok.status(), 200);
+    assert!(ok.text().await.unwrap().contains("go-plus"));
+    let anonymous = post(serde_json::json!({"model": "glm-oc", "messages": []}))
+        .await
+        .unwrap();
+    assert_eq!(
+        anonymous.status(),
+        200,
+        "a fresh session is sent without a cache key"
+    );
+    let rejected =
+        post(serde_json::json!({"model": "glm-oc", "messages": [], "user": "oc-bad-request"}))
+            .await
+            .unwrap();
+    assert_eq!(rejected.status(), 400);
+
+    let seen = mock.lock().unwrap().opencode_requests.clone();
+    assert!(seen.len() >= 3);
+    assert_eq!(seen[0].0.as_deref(), Some("sess-oc"));
+    assert!(
+        seen.iter()
+            .all(|(session, _)| session.as_deref().is_some_and(|s| !s.is_empty()))
+    );
+    assert!(seen.iter().all(|(_, ua)| {
+        ua.as_deref()
+            .is_some_and(|ua| ua.starts_with("underclass/"))
+    }));
+
+    let account = store.get_account("acc-oc").unwrap();
+    assert_eq!(
+        account.status,
+        AccountStatus::Healthy,
+        "a 400 never cools the account"
+    );
+    assert_eq!(
+        account.plan.as_deref(),
+        Some("go-plus"),
+        "plan learned from usage"
+    );
+    let rows = store.usage_records(&Default::default()).unwrap();
+    assert!(rows.iter().any(|r| r.backend == "opencode"
+        && r.input_tokens == Some(7)
+        && r.output_tokens == Some(2)));
 }

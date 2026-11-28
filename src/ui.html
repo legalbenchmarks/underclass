@@ -79,7 +79,7 @@
 </head>
 <body>
 <main>
-  <h1>underclass <small>pooled Codex, Copilot and Claude subscriptions</small></h1>
+  <h1>underclass <small>pooled Codex, Copilot, Claude and OpenCode Go subscriptions</small></h1>
 
   <section class="card">
     <div class="row" style="justify-content: space-between">
@@ -181,6 +181,7 @@
       <option value="codex">codex</option>
       <option value="copilot">copilot</option>
       <option value="claude">claude</option>
+      <option value="opencode">opencode</option>
     </select>
     <label>models (JSON array of {id, name, context, input, output})</label>
     <textarea id="catalogEditor" rows="10"></textarea>
@@ -202,10 +203,18 @@
       <option value="codex">ChatGPT / Codex</option>
       <option value="copilot">GitHub Copilot</option>
       <option value="claude">Claude Code (Anthropic)</option>
+      <option value="opencode">OpenCode Go (API key)</option>
     </select>
     <div id="enterpriseWrap" style="display:none">
       <label>GitHub Enterprise URL or domain (blank for github.com)</label>
       <input id="flowEnterprise" placeholder="company.ghe.com">
+    </div>
+    <div id="apiKeyWrap" style="display:none">
+      <label for="flowKeyLabel">label</label>
+      <input id="flowKeyLabel" placeholder="team Go Plus" autocomplete="off">
+      <label for="flowKey">API key</label>
+      <input id="flowKey" type="password" autocomplete="off" placeholder="from opencode.ai, Go plan">
+      <p class="muted">The key is checked against OpenCode's usage API before it is stored.</p>
     </div>
     <div class="row" style="margin-top:16px">
       <button class="primary" onclick="beginFlow()">Continue</button>
@@ -280,12 +289,17 @@ function formatRenewal(resetAt, now) {
 }
 
 // @cc [owner:ghuntley,label:ui] account-quota-remaining
-// Both providers MUST show percent remaining in the matching duration column;
+// Every provider with quota windows MUST show percent remaining in the matching duration column
+// (OpenCode Go: rolling as 5h, weekly as 1 week);
 // each renewal MUST use that same window's deadline, regardless of account status.
 // Absent windows MUST remain unknown rather than imply unused quota.
 function formatRemaining(account, seconds, now = Date.now()) {
   let used, resetAt;
-  if (account.backend === 'claude') {
+  if (account.backend === 'opencode') {
+    const meter = account.observation?.[seconds === 18000 ? 'rolling' : 'weekly'];
+    used = meter?.percent;
+    resetAt = meter?.resets_at_ms;
+  } else if (account.backend === 'claude') {
     const key = seconds === 18000 ? 'five_hour' : 'seven_day';
     const window = account.observation?.[key];
     const utilization = window?.utilization;
@@ -312,6 +326,10 @@ const PLAN_INFO = {
     ultra: { name: 'Ultra', price: '$200 / month (formerly Max 20x)' },
     team: { name: 'Team', price: '$25 / seat / month' },
     enterprise: { name: 'Enterprise', price: 'custom' },
+  },
+  opencode: {
+    go: { name: 'Go', price: '$10 / month' },
+    'go-plus': { name: 'Go Plus', price: '$40 / month' },
   },
   codex: {
     plus: { name: 'Plus', price: '$20 / month' },
@@ -344,9 +362,21 @@ function formatScoped(account, now = Date.now()) {
   }).join('\n');
 }
 
-// The weekly cell; model-scoped windows (such as Fable) show in its tooltip.
+// @cc [owner:ghuntley,label:ui] opencode-monthly-tooltip
+// The OpenCode Go monthly meter MUST show its percent left and renewal in the 1 week cell's
+// tooltip; an absent meter MUST yield an empty string rather than imply unused quota.
+function formatMonthly(account, now = Date.now()) {
+  if (account.backend !== 'opencode') return '';
+  const meter = account.observation?.monthly;
+  if (typeof meter?.percent !== 'number' || !Number.isFinite(meter.percent)) return '';
+  const left = Math.round(Math.max(0, Math.min(100, 100 - meter.percent))) + '% left';
+  return `Month: ${left}, ${formatRenewal(meter.resets_at_ms, now).toLowerCase()}`;
+}
+
+// The weekly cell; model-scoped windows (such as Fable) and the OpenCode Go month show in its
+// tooltip.
 function weekCell(a) {
-  const scoped = formatScoped(a);
+  const scoped = formatScoped(a) || formatMonthly(a);
   const attrs = scoped ? ` class="nowrap plan-hint" data-tip="${esc(scoped)}"` : ' class="nowrap"';
   return `<td${attrs}>${formatRemaining(a, 604800)}</td>`;
 }
@@ -394,7 +424,7 @@ async function loadState() {
         ${weekCell(a)}
         <td class="nowrap">${formatResets(a)}</td>
         <td><div class="actions">
-          ${a.status === 'auth_error' ? iconButton('relogin', 'Re-login', `relogin('${a.id}')`, 'primary') : ''}
+          ${a.status === 'auth_error' ? iconButton('relogin', a.backend === 'opencode' ? 'Replace key' : 'Re-login', `relogin('${a.id}', '${a.backend}')`, 'primary') : ''}
           ${(a.backend === 'codex' && a.usage && a.usage.available_resets > 0) || (a.backend === 'claude' && a.observation && a.observation.reset_credits > 0) ? iconButton('reset', 'Use a banked reset', `useReset('${a.id}')`) : ''}
           ${a.status === 'disabled' || a.status === 'auth_error' ? iconButton('enable', 'Enable', `acct('${a.id}','enable')`) : ''}
           ${a.status !== 'disabled' ? iconButton('disable', 'Disable', `acct('${a.id}','disable')`) : ''}
@@ -595,22 +625,52 @@ async function saveCatalog() {
   if (res.ok) { document.getElementById('catalogMsg').textContent = 'saved'; loadState(); }
 }
 
-document.getElementById('flowBackend').addEventListener('change', () => {
-  document.getElementById('enterpriseWrap').style.display =
-    document.getElementById('flowBackend').value === 'copilot' ? 'block' : 'none';
-});
+function showBackendFields() {
+  const backend = document.getElementById('flowBackend').value;
+  document.getElementById('enterpriseWrap').style.display = backend === 'copilot' ? 'block' : 'none';
+  document.getElementById('apiKeyWrap').style.display = backend === 'opencode' ? 'block' : 'none';
+}
+document.getElementById('flowBackend').addEventListener('change', showBackendFields);
+
+// The account whose key the dialog replaces, or null when it adds an account.
+let replaceAccount = null;
 
 async function startFlow() {
+  replaceAccount = null;
+  document.getElementById('flowTitle').textContent = 'Add account';
+  document.getElementById('flowBackend').disabled = false;
   document.getElementById('flowIdle').style.display = 'block';
   document.getElementById('flowPending').style.display = 'none';
   document.getElementById('flowAwaitingCode').style.display = 'none';
   document.getElementById('flowDone').style.display = 'none';
   document.getElementById('flowFailed').style.display = 'none';
+  showBackendFields();
   document.getElementById('flowDialog').showModal();
+}
+
+async function submitApiKey(backend) {
+  const keyInput = document.getElementById('flowKey');
+  const key = keyInput.value.trim();
+  const label = document.getElementById('flowKeyLabel').value.trim();
+  if (!key || (!label && !replaceAccount)) { alert('Enter a label and the API key.'); return; }
+  const res = await api('/admin/api/accounts/api-key', { method: 'POST', body: JSON.stringify({
+    backend, key, label: label || null, replace_account: replaceAccount,
+  }) });
+  keyInput.value = '';
+  const data = await res.json().catch(() => ({}));
+  document.getElementById('flowIdle').style.display = 'none';
+  if (res.ok) {
+    document.getElementById('flowDone').style.display = 'block';
+  } else {
+    document.getElementById('flowError').textContent = data.message || data.error || ('HTTP ' + res.status);
+    document.getElementById('flowFailed').style.display = 'block';
+  }
+  loadState();
 }
 
 async function beginFlow() {
   const backend = document.getElementById('flowBackend').value;
+  if (backend === 'opencode') return submitApiKey(backend);
   const body = { backend };
   if (backend === 'copilot') {
     const ent = document.getElementById('flowEnterprise').value.trim();
@@ -674,13 +734,28 @@ function pollFlow(flowId) {
   }, 2000);
 }
 
-function closeFlow() { clearInterval(flowTimer); document.getElementById('flowDialog').close(); loadState(); }
+function closeFlow() {
+  clearInterval(flowTimer);
+  document.getElementById('flowKey').value = '';
+  document.getElementById('flowDialog').close();
+  loadState();
+}
 
 async function acct(id, action) {
   await api('/admin/api/accounts/' + id + '/' + action, { method: 'POST' });
   loadState();
 }
-async function relogin(id) {
+async function relogin(id, backend) {
+  if (backend === 'opencode') {
+    // An API-key account re-logs in by replacing its key.
+    await startFlow();
+    replaceAccount = id;
+    document.getElementById('flowTitle').textContent = 'Replace OpenCode Go key';
+    document.getElementById('flowBackend').value = 'opencode';
+    document.getElementById('flowBackend').disabled = true;
+    showBackendFields();
+    return;
+  }
   const res = await api('/admin/api/accounts/' + id + '/relogin', { method: 'POST' });
   if (res.ok) {
     const data = await res.json();

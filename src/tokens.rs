@@ -11,8 +11,9 @@ const PROACTIVE_REFRESH_MARGIN_MS: i64 = 5 * 60 * 1000;
 /// How often a Codex refresh token is rotated proactively, independent of access-token expiry.
 ///
 /// Codex access tokens are valid for roughly 6.6-10 days, so without this the stored refresh token
-/// would sit untouched for over a week. Copilot is excluded: its GitHub OAuth token does not expire
-/// and `force_refresh` returns it verbatim, so there is nothing to rotate.
+/// would sit untouched for over a week. Copilot and OpenCode are excluded: a GitHub OAuth token and
+/// an OpenCode API key do not expire and `force_refresh` returns them verbatim, so there is
+/// nothing to rotate.
 pub const ROTATION_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
 
 /// Reports whether `account`'s refresh token is due for proactive rotation.
@@ -142,14 +143,15 @@ impl TokenManager {
     /// @cc [owner:ghuntley,label:auth] proactive-refresh-margin
     /// `access_token` MUST return the cached Codex access token while it remains valid beyond
     /// `PROACTIVE_REFRESH_MARGIN_MS` from expiry, and MUST force a refresh otherwise. For Copilot
-    /// it MUST return the stored GitHub token directly (it never expires or refreshes). For Claude
+    /// it MUST return the stored GitHub token directly (it never expires or refreshes), and for
+    /// OpenCode the stored API key, likewise. For Claude
     /// it MUST return the stored OAuth token while it remains valid beyond the same margin, and
     /// MUST refresh it otherwise. An expiring token MUST be refreshed through
     /// `refresh_if_expiring`, so concurrent callers holding the same stale snapshot share one
     /// refresh instead of rotating the refresh token once each.
     pub async fn access_token(&self, account: &Account) -> Result<String, TokenError> {
         match account.backend {
-            crate::models::BackendId::Copilot => account
+            crate::models::BackendId::Copilot | crate::models::BackendId::OpenCode => account
                 .refresh_token
                 .clone()
                 .ok_or(TokenError::MissingToken),
@@ -191,8 +193,10 @@ impl TokenManager {
             .store
             .get_account(account_id)
             .ok_or(TokenError::MissingToken)?;
-        if account.backend != crate::models::BackendId::Copilot
-            && let Some(token) = &account.access_token
+        if !matches!(
+            account.backend,
+            crate::models::BackendId::Copilot | crate::models::BackendId::OpenCode
+        ) && let Some(token) = &account.access_token
             && account
                 .expires_at
                 .saturating_sub(PROACTIVE_REFRESH_MARGIN_MS)
@@ -249,7 +253,9 @@ impl TokenManager {
             .ok_or(TokenError::MissingToken)?;
 
         match account.backend {
-            crate::models::BackendId::Copilot => Ok(refresh_token),
+            crate::models::BackendId::Copilot | crate::models::BackendId::OpenCode => {
+                Ok(refresh_token)
+            }
             crate::models::BackendId::Codex => {
                 let tokens = crate::codex::refresh(&self.client, &refresh_token)
                     .await
@@ -351,6 +357,34 @@ mod tests {
             i64::MAX
         ));
         assert!(!rotation_due(&account(BackendId::Codex, None, 0), i64::MAX));
+    }
+
+    #[test]
+    fn opencode_api_keys_are_never_due() {
+        assert!(!rotation_due(
+            &account(BackendId::OpenCode, Some("sk-key"), 0),
+            i64::MAX
+        ));
+    }
+
+    #[tokio::test]
+    async fn opencode_access_token_is_the_stored_key_without_a_refresh() {
+        let dir = std::env::temp_dir().join(format!("uc-oc-{}", crate::models::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(Store::open(&dir.join("pool.db")).unwrap());
+        let mut a = account(BackendId::OpenCode, Some("sk-key"), 0);
+        a.access_token = None;
+        a.expires_at = 0;
+        store.upsert_account(&a);
+        let manager = TokenManager::new(store, Client::new());
+        assert_eq!(manager.access_token(&a).await.unwrap(), "sk-key");
+        assert_eq!(manager.force_refresh(&a.id).await.unwrap(), "sk-key");
+        a.refresh_token = None;
+        assert!(matches!(
+            manager.access_token(&a).await,
+            Err(TokenError::MissingToken)
+        ));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -84,6 +84,28 @@ struct UsageFinish {
     /// Where an upstream event surfaced: `stream`, or `stream_failover` when the attempt was
     /// discarded and retried on another account.
     detail: &'static str,
+    /// Learns the account's plan from the body's usage object, for backends that report it.
+    plan: PlanHook,
+}
+
+struct PlanHook {
+    backend: Arc<dyn crate::provider::Backend>,
+    account_id: String,
+    current: Option<String>,
+}
+
+impl PlanHook {
+    /// @cc [owner:ghuntley,label:proxy] plan-learned-from-usage
+    /// A plan the backend reads from a response's usage object MUST be stored on the account only
+    /// when it differs from the known plan; the pool picks it up on its next store sync.
+    fn learn(&self, store: &Store, usage: Option<&Value>) {
+        let Some(plan) = usage.and_then(|u| self.backend.plan_from_usage(u)) else {
+            return;
+        };
+        if self.current.as_deref() != Some(plan.as_str()) {
+            store.update_plan(&self.account_id, &plan);
+        }
+    }
 }
 
 impl Drop for UsageFinish {
@@ -92,6 +114,8 @@ impl Drop for UsageFinish {
             self.record.input_tokens = Some(counts.input_tokens);
             self.record.output_tokens = Some(counts.output_tokens);
         }
+        self.plan
+            .learn(&self.store, self.tap.usage_object().as_ref());
         let report = self.tap.report(self.ended.unwrap_or(StreamEnd::Dropped));
         let duration_ms = (now_ms() - self.record.ts).max(0);
         self.record.duration_ms = Some(duration_ms);
@@ -1033,6 +1057,11 @@ async fn attempt_account(
             tap: UsageTap::new(is_stream, backend.usage_dialect(endpoint)),
             ended: None,
             detail: "stream",
+            plan: PlanHook {
+                backend: backend.clone(),
+                account_id: selection.account_id.clone(),
+                current: account.plan.clone(),
+            },
         };
         let mut held: VecDeque<axum::body::Bytes> = VecDeque::new();
         if is_stream {

@@ -122,3 +122,29 @@ test('Model-scoped weekly windows show model, percent left and renewal; absent i
   assert.equal(context.formatResets({ backend: 'claude', observation: { reset_credits: null } }), '—');
   assert.equal(context.formatResets({ backend: 'claude', observation: { reset_credits: 2 } }), '2 available');
 });
+
+test('OpenCode Go shows rolling as 5h and weekly as 1 week, with the month in the tooltip', () => {
+  const now = 1800000000000;
+  const account = { backend: 'opencode', plan: 'go-plus', observation: {
+    rolling: { status: 'ok', percent: 0, resets_at_ms: now + 2 * 3600000 + 15 * 60000 },
+    weekly: { status: 'ok', percent: 16, resets_at_ms: now + 3 * 86400000 + 4 * 3600000 },
+    monthly: { status: 'ok', percent: 50, resets_at_ms: now + 16 * 86400000 },
+  } };
+  assert.equal(context.formatRemaining(account, 18000, now), '100% left<br><span class="muted">Renews in 2h 15m</span>');
+  assert.equal(context.formatRemaining(account, 604800, now), '84% left<br><span class="muted">Renews in 3d 4h</span>');
+  assert.equal(context.formatMonthly(account, now), 'Month: 50% left, renews in 16d 0h');
+  assert.match(context.formatPlan(account), /data-tip="Go Plus: \$40 \/ month">Go Plus</);
+  assert.match(context.formatPlan({ backend: 'opencode', plan: 'go' }), /data-tip="Go: \$10 \/ month">Go</);
+  assert.equal(remaining({ backend: 'opencode' }, 18000), '—');
+  assert.equal(remaining({ backend: 'opencode', observation: { weekly: { percent: null } } }, 604800), '—');
+  assert.equal(context.formatMonthly({ backend: 'opencode' }, now), '');
+  assert.equal(context.formatMonthly({ backend: 'claude', observation: { monthly: { percent: 1 } } }, now), '');
+  assert.equal(remaining({ backend: 'opencode', observation: { rolling: { percent: 120 } } }, 18000), '0% left');
+});
+
+test('the Add account dialog offers OpenCode Go by API key with a password field', () => {
+  const dialog = html.match(/<dialog id="flowDialog">([\s\S]*?)<\/dialog>/)[1];
+  assert.match(dialog, /<option value="opencode">OpenCode Go \(API key\)<\/option>/);
+  assert.match(dialog, /<input id="flowKey" type="password"/);
+  assert.match(html, /<select id="catalogBackend"[\s\S]*?<option value="opencode">opencode<\/option>/);
+});
