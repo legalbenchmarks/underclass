@@ -269,22 +269,9 @@ pub async fn submit_flow_code(
 ) -> Response {
     let backend = state.flows.get(&id).map(|flow| flow.backend);
     let result = match backend {
-        Some(BackendId::Antigravity) => crate::antigravity::submit_code(
-            state.client.clone(),
-            state.store.clone(),
-            state.flows.clone(),
-            &id,
-            &body.code,
-        )
-        .await
-        .map(|(account_id, models)| {
-            // The models the sign-in read are published under the catalog lock; no second call.
-            if let (Some(models), Some(account)) = (models, state.store.get_account(&account_id)) {
-                crate::antigravity::publish_models(&state, &account, &models);
-            }
-            account_id
-        })
-        .map_err(|e| e.to_string()),
+        Some(BackendId::Antigravity) => crate::antigravity::submit_code(&state, &id, &body.code)
+            .await
+            .map_err(|e| e.to_string()),
         _ => crate::claude::submit_code(
             state.client.clone(),
             state.store.clone(),

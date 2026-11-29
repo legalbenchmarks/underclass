@@ -56,6 +56,41 @@ pub fn model_allowed(model: &str) -> bool {
     model.starts_with("gemini-") && model.len() > "gemini-".len()
 }
 
+/// Thinking levels a Gemini model id may carry as a suffix, in the order a request without a
+/// level prefers them.
+const LEVELS: &[&str] = &["high", "medium", "low", "xhigh"];
+
+/// @cc [owner:ghuntley,label:proxy] gemini-thinking-variant
+/// `resolve_variant` MUST return the requested model when `served` accepts it. Otherwise, when a
+/// `<model>-<level>` variant is served, it MUST return the variant matching the request's
+/// `generationConfig.thinkingConfig.thinkingLevel` (case-insensitive; `max` reads as `xhigh`),
+/// else the first served of high, medium, low, xhigh; with no served variant it MUST return the
+/// requested model unchanged.
+pub fn resolve_variant(model: &str, body: &Value, served: impl Fn(&str) -> bool) -> String {
+    if served(model) {
+        return model.to_string();
+    }
+    let requested = body
+        .get("generationConfig")
+        .or_else(|| body.get("generation_config"))
+        .and_then(|c| c.get("thinkingConfig").or_else(|| c.get("thinking_config")))
+        .and_then(|t| t.get("thinkingLevel").or_else(|| t.get("thinking_level")))
+        .and_then(Value::as_str)
+        .map(|l| l.to_ascii_lowercase())
+        .map(|l| if l == "max" { "xhigh".to_string() } else { l });
+    if let Some(level) = requested {
+        let candidate = format!("{model}-{level}");
+        if served(&candidate) {
+            return candidate;
+        }
+    }
+    LEVELS
+        .iter()
+        .map(|level| format!("{model}-{level}"))
+        .find(|candidate| served(candidate))
+        .unwrap_or_else(|| model.to_string())
+}
+
 /// Client headers that name a conversation, in the order they are preferred.
 const SESSION_HEADERS: &[&str] = &["x-session-id", "session-id", "x-underclass-session"];
 
@@ -124,6 +159,25 @@ mod tests {
         assert!(!action_allowed("/v1beta/models/gemini-4-neon:onboardUser"));
         assert!(!action_allowed("/v1beta/models/gemini-4-neon:countTokens"));
         assert!(!action_allowed("/v1beta/models/gemini-4-neon"));
+    }
+
+    #[test]
+    fn bare_families_resolve_to_a_served_thinking_level() {
+        let served = |m: &str| {
+            ["gemini-4-neon-low", "gemini-4-neon-high", "gemini-4-neon-xhigh", "gemini-2.5-flash"]
+                .contains(&m)
+        };
+        let none = serde_json::json!({});
+        assert_eq!(resolve_variant("gemini-4-neon", &none, served), "gemini-4-neon-high");
+        let low = serde_json::json!({"generationConfig": {"thinkingConfig": {"thinkingLevel": "LOW"}}});
+        assert_eq!(resolve_variant("gemini-4-neon", &low, served), "gemini-4-neon-low");
+        let max = serde_json::json!({"generationConfig": {"thinkingConfig": {"thinkingLevel": "max"}}});
+        assert_eq!(resolve_variant("gemini-4-neon", &max, served), "gemini-4-neon-xhigh");
+        let medium = serde_json::json!({"generationConfig": {"thinkingConfig": {"thinkingLevel": "medium"}}});
+        assert_eq!(resolve_variant("gemini-4-neon", &medium, served), "gemini-4-neon-high");
+        assert_eq!(resolve_variant("gemini-2.5-flash", &none, served), "gemini-2.5-flash");
+        assert_eq!(resolve_variant("gemini-9", &none, served), "gemini-9");
+        assert_eq!(resolve_variant("gemini-4-neon-low", &none, served), "gemini-4-neon-low");
     }
 
     #[test]

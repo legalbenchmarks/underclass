@@ -546,7 +546,15 @@ async fn run(state: Arc<AppState>, req: Request, surface: Surface) -> Response {
     }
 
     let model = match surface {
-        Surface::Gemini => crate::gemini::model_from_path(&path),
+        Surface::Gemini => {
+            // A bare family (`gemini-4-neon`, as the Gemini SDKs and `agy` send it) resolves to
+            // the served thinking-level variant (`gemini-4-neon-high`).
+            let requested = crate::gemini::model_from_path(&path);
+            let pool = state.pool.lock().unwrap();
+            crate::gemini::resolve_variant(&requested, &body, |m| {
+                pool.serves_on_surface(m, Surface::Gemini)
+            })
+        }
         _ => crate::models::normalize_model_name(
             body.get("model")
                 .and_then(|v| v.as_str())

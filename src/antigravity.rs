@@ -14,7 +14,7 @@ use http::HeaderMap;
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 
 /// The Antigravity Hub's public OAuth client id (an installed-app client).
 pub const DEFAULT_CLIENT_ID: &str =
@@ -842,13 +842,22 @@ pub async fn start_flow(
 }
 
 /// Completes the flow with the redirect address (or code) the user pasted back.
+/// @cc [owner:ghuntley,label:auth] antigravity-sign-in-validated
+/// `submit_code` MUST save an account, and report the flow authorized, only after the account's
+/// model list was read successfully, and only while the breaker admits requests. Any failure of
+/// that read MUST reject the sign-in without saving the new credentials; a 401 or 403 MUST also
+/// count toward the breaker and mark the account being signed in again (if any) refused. The
+/// models read MUST be published through `publish_models`.
 pub async fn submit_code(
-    client: Client,
-    store: Arc<Store>,
-    flows: FlowRegistry,
+    state: &crate::proxy::AppState,
     flow_id: &str,
     pasted: &str,
-) -> Result<(String, Option<Vec<ModelQuota>>), AuthError> {
+) -> Result<String, AuthError> {
+    let store = state.store.clone();
+    let flows = state.flows.clone();
+    let Some(backend) = state.backends.get(&BackendId::Antigravity).cloned() else {
+        return Err(AuthError::Failed("the Antigravity backend is not configured".into()));
+    };
     let Some(flow) = flows.get(flow_id) else {
         return Err(AuthError::Failed("unknown flow".into()));
     };
@@ -866,7 +875,11 @@ pub async fn submit_code(
             "state mismatch: paste the whole address of the page you were sent to".into(),
         ));
     }
-    let _ = client;
+    if !backend.accepts_client(&HeaderMap::new(), &Value::Null) {
+        return Err(AuthError::Failed(
+            "the Antigravity breaker has tripped; check the log and restart before signing in".into(),
+        ));
+    }
     // One client for this account's control calls, so no connection carries two identities.
     let client = hub_control_client();
     let tokens = exchange(&client, &code, &oauth.verifier).await?;
@@ -919,26 +932,47 @@ once with it, then sign in again"
             account
         }
     };
-    // Check the account before anything is saved: a refused model list rejects the sign-in, so a
-    // refused account is never written back as healthy. The caller publishes the models.
+    // Check the account before anything is saved: only a model list read successfully admits it,
+    // so a refused or unverified account is never written back as healthy.
+    if !backend.accepts_client(&HeaderMap::new(), &Value::Null) {
+        return Err(AuthError::Failed("the Antigravity breaker has tripped; nothing was saved".into()));
+    }
     let models = match fetch_available_models(&client, &tokens.access_token, &account_project(&account))
         .await
     {
+        Ok(models) => models,
         Err(AuthError::Status(status @ (401 | 403))) => {
+            // `refuse_account` counts the refusal toward the breaker; without an account to
+            // quarantine, count it here.
+            match flow
+                .replace_account
+                .as_deref()
+                .and_then(|id| store.get_account(id))
+            {
+                Some(existing) => refuse_account(state, &*backend, &existing),
+                None => {
+                    let _ = backend.stream_failure_outcome("permission_denied", now_ms());
+                }
+            }
             return Err(AuthError::Failed(format!(
                 "Google refused this account's model list ({status}); nothing was saved"
             )));
         }
-        other => other.ok(),
+        Err(e) => {
+            return Err(AuthError::Failed(format!(
+                "could not verify the account's models ({e}); nothing was saved, try again"
+            )));
+        }
     };
     store.upsert_account(&account);
+    publish_models(state, &account, &models);
     flows.set_state(
         flow_id,
         FlowState::Authorized {
             account_id: account.id.clone(),
         },
     );
-    Ok((account.id, models))
+    Ok(account.id)
 }
 
 /// Adds an account's models to the backend's catalog. Every account's models stay listed; an

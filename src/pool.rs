@@ -131,6 +131,13 @@ impl PoolCore {
         out
     }
 
+    /// Whether any backend that serves `surface` lists `model` in its catalog.
+    pub fn serves_on_surface(&self, model: &str, surface: Surface) -> bool {
+        BackendId::all()
+            .into_iter()
+            .any(|b| self.serves_surface(b, surface) && self.serves(b, model))
+    }
+
     /// Whether a backend can serve the given request surface at all.
     pub fn serves_surface(&self, backend: BackendId, surface: Surface) -> bool {
         self.surfaces
