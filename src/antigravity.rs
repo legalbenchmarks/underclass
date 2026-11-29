@@ -643,7 +643,7 @@ fn refresh_states() -> &'static Mutex<std::collections::HashMap<String, RefreshS
 
 /// Serializes catalog merges with their publication to the pool, so two reads never drop each
 /// other's additions or publish out of order.
-fn catalog_lock() -> &'static Mutex<()> {
+pub fn catalog_lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(Default::default)
 }
@@ -702,6 +702,51 @@ fn refuse_account(state: &crate::proxy::AppState, backend: &dyn Backend, account
         "auth_error",
         "Google refused the model list (403)",
     );
+}
+
+/// @cc [owner:ghuntley,label:pool] antigravity-publish-models
+/// `publish_models` MUST store an account's quota view, merge its models into the catalog and
+/// publish the catalog to the pool under `catalog_lock`, cool the models it has exhausted on it,
+/// and cool on every account with a stored view the catalog models that account did not list.
+/// It makes no upstream call.
+pub fn publish_models(state: &crate::proxy::AppState, account: &Account, models: &[ModelQuota]) {
+    state.observations.lock().unwrap().insert(
+        account.id.clone(),
+        usage_view(models, account.plan.as_deref()),
+    );
+    let _catalog = catalog_lock().lock().unwrap();
+    let ids = merge_catalog(&state.store, models);
+    let now = now_ms();
+    let exhausted = quota_cooldowns(models, &[], now, ABSENT_MODEL_COOLDOWN_MS);
+    // Every account read so far (its last model list is its stored view) is cooled for
+    // the catalog models it did not list, so a model that a later read adds is covered.
+    let listed: Vec<(String, std::collections::HashSet<String>)> = state
+        .observations
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, view)| view.get("kind").and_then(Value::as_str) == Some("antigravity"))
+        .map(|(id, view)| {
+            let models = view
+                .get("models")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|m| m.get("id").and_then(Value::as_str).map(str::to_string))
+                .collect();
+            (id.clone(), models)
+        })
+        .collect();
+    let mut pool = state.pool.lock().unwrap();
+    pool.set_catalog(BackendId::Antigravity, ids.clone());
+    for (model, until) in exhausted {
+        pool.report_model_quota(&account.id, &model, until);
+    }
+    for (other, its_models) in &listed {
+        for model in ids.iter().filter(|m| !its_models.contains(*m)) {
+            pool.report_model_quota(other, model, now.saturating_add(ABSENT_MODEL_COOLDOWN_MS));
+        }
+    }
 }
 
 /// @cc [owner:ghuntley,label:pool] antigravity-refresh-quota
@@ -766,43 +811,7 @@ pub async fn refresh_quota(
         }
         Err(e) => Err(RefreshError::Failed(e.to_string())),
         Ok(models) => {
-            state.observations.lock().unwrap().insert(
-                account.id.clone(),
-                usage_view(&models, account.plan.as_deref()),
-            );
-            let _catalog = catalog_lock().lock().unwrap();
-            let ids = merge_catalog(&state.store, &models);
-            let now = now_ms();
-            let exhausted = quota_cooldowns(&models, &[], now, ABSENT_MODEL_COOLDOWN_MS);
-            // Every account read so far (its last model list is its stored view) is cooled for
-            // the catalog models it did not list, so a model that a later read adds is covered.
-            let listed: Vec<(String, std::collections::HashSet<String>)> = state
-                .observations
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|(_, view)| view.get("kind").and_then(Value::as_str) == Some("antigravity"))
-                .map(|(id, view)| {
-                    let models = view
-                        .get("models")
-                        .and_then(Value::as_array)
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|m| m.get("id").and_then(Value::as_str).map(str::to_string))
-                        .collect();
-                    (id.clone(), models)
-                })
-                .collect();
-            let mut pool = state.pool.lock().unwrap();
-            pool.set_catalog(BackendId::Antigravity, ids.clone());
-            for (model, until) in exhausted {
-                pool.report_model_quota(&account.id, &model, until);
-            }
-            for (other, its_models) in &listed {
-                for model in ids.iter().filter(|m| !its_models.contains(*m)) {
-                    pool.report_model_quota(other, model, now.saturating_add(ABSENT_MODEL_COOLDOWN_MS));
-                }
-            }
+            publish_models(state, &account, &models);
             Ok(models.len())
         }
     }
@@ -839,7 +848,7 @@ pub async fn submit_code(
     flows: FlowRegistry,
     flow_id: &str,
     pasted: &str,
-) -> Result<String, AuthError> {
+) -> Result<(String, Option<Vec<ModelQuota>>), AuthError> {
     let Some(flow) = flows.get(flow_id) else {
         return Err(AuthError::Failed("unknown flow".into()));
     };
@@ -910,8 +919,18 @@ once with it, then sign in again"
             account
         }
     };
-    // The model list is read right after sign-in through `refresh_quota` (by the caller), the
-    // one path that merges and publishes the catalog under its lock.
+    // Check the account before anything is saved: a refused model list rejects the sign-in, so a
+    // refused account is never written back as healthy. The caller publishes the models.
+    let models = match fetch_available_models(&client, &tokens.access_token, &account_project(&account))
+        .await
+    {
+        Err(AuthError::Status(status @ (401 | 403))) => {
+            return Err(AuthError::Failed(format!(
+                "Google refused this account's model list ({status}); nothing was saved"
+            )));
+        }
+        other => other.ok(),
+    };
     store.upsert_account(&account);
     flows.set_state(
         flow_id,
@@ -919,7 +938,7 @@ once with it, then sign in again"
             account_id: account.id.clone(),
         },
     );
-    Ok(account.id)
+    Ok((account.id, models))
 }
 
 /// Adds an account's models to the backend's catalog. Every account's models stay listed; an
