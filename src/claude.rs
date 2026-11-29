@@ -809,17 +809,12 @@ pub fn authorize_url(pkce: &Pkce) -> String {
 /// as `http://localhost:54545/callback?code=…&state=…`; both are accepted.
 pub fn split_pasted_code(pasted: &str) -> (String, Option<String>) {
     let trimmed = pasted.trim();
-    if let Some((code, state)) = trimmed.split_once('#') {
-        return (
-            code.trim().to_string(),
-            Some(state.trim().to_string()).filter(|s| !s.is_empty()),
-        );
-    }
     if trimmed.contains("code=") {
-        let query = trimmed
+        let without_fragment = trimmed.split('#').next().unwrap_or(trimmed);
+        let query = without_fragment
             .split_once('?')
             .map(|(_, query)| query)
-            .unwrap_or(trimmed);
+            .unwrap_or(without_fragment);
         let mut code = None;
         let mut state = None;
         for pair in query.split('&') {
@@ -836,6 +831,12 @@ pub fn split_pasted_code(pasted: &str) -> (String, Option<String>) {
         if let Some(code) = code {
             return (code, state.filter(|s| !s.is_empty()));
         }
+    }
+    if let Some((code, state)) = trimmed.split_once('#') {
+        return (
+            code.trim().to_string(),
+            Some(state.trim().to_string()).filter(|s| !s.is_empty()),
+        );
     }
     (trimmed.to_string(), None)
 }
@@ -1961,6 +1962,10 @@ mod tests {
         assert_eq!(
             split_pasted_code("http://localhost:54545/callback?code=a%2Bb&state="),
             ("a+b".to_string(), None)
+        );
+        assert_eq!(
+            split_pasted_code("http://localhost:51121/oauth-callback?state=st-1&code=4%2F0Ab_x#frag"),
+            ("4/0Ab_x".to_string(), Some("st-1".to_string()))
         );
     }
 

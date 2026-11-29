@@ -1107,14 +1107,19 @@ async fn attempt_account(
             started_ms,
         );
         if let Ok(value) = serde_json::from_str::<Value>(&body_text) {
-            if let Some(counts) = usage_from_dialect(&value, backend.usage_dialect(endpoint)) {
+            let dialect = backend.usage_dialect(endpoint);
+            if let Some(counts) = usage_from_dialect(&value, dialect) {
                 record.input_tokens = Some(counts.input_tokens);
                 record.output_tokens = Some(counts.output_tokens);
             }
-            record.error_code = value
-                .get("error")
-                .and_then(crate::usage::error_code)
-                .or_else(|| crate::usage::error_code(&value));
+            record.error_code = if dialect == crate::usage::UsageDialect::Gemini {
+                value.get("error").and_then(crate::usage::gemini_error_code)
+            } else {
+                value
+                    .get("error")
+                    .and_then(crate::usage::error_code)
+                    .or_else(|| crate::usage::error_code(&value))
+            };
         }
         persist_usage(&state.store, &record);
         let kind = crate::usage::event_kind(record.error_code.as_deref());

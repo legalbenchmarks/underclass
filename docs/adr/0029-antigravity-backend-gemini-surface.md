@@ -95,8 +95,9 @@ Pooling these accounts is the operator's decision and risk; this backend cannot 
   use the pool by pointing its base URL at underclass. OpenAI-shaped clients cannot until a
   translation layer exists; it is not built.
 - The backend tracks a private API. A change of the envelope, the minimum Hub version or the
-  OAuth client breaks it until underclass is updated; the version is configuration, so a bump
-  needs no release. CLIProxyAPI's Antigravity executor is the reference to watch.
+  OAuth client breaks it until underclass is updated; the version is configuration, though a new
+  Hub release needs its `(version, changelist)` pair added to the allowlist so a mismatched
+  changelist is never sent. CLIProxyAPI's Antigravity executor is the reference to watch.
 - The identity filter changes the client's prompt by removing those lines. It can be turned off.
 - Thought signatures pass through. After a failover to another account the next turn carries a
   signature from the first account; whether Google accepts it is not tested.
@@ -107,7 +108,8 @@ Pooling these accounts is the operator's decision and risk; this backend cannot 
   calls.
 - reqwest sends `Accept: */*` on every request and cannot be told not to; the proxy's own
   `Accept` is removed for this backend.
-- Not built: a per-account outbound proxy (1 to 2 accounts per IP is the operators' advice), the
-  Hub manifest version fetch, and an alias from `gemini-4-neon` to a thinking level.
+- Not built: a per-account outbound proxy (1 to 2 accounts per IP is the operators' advice) and the
+  Hub manifest version fetch. Bare model families (such as `gemini-4-neon`) resolve to a served
+  thinking-level variant (`gemini::resolve_variant`).
 - The account risk stands. A tripped breaker or a `TOS_VIOLATION` in the log means stop and
   look; the appeal form is in Google's error.
