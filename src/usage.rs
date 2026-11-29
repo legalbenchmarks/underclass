@@ -622,13 +622,19 @@ impl UsageTap {
         if !whole_body || self.overflow || self.buffer.is_empty() {
             return None;
         }
-        serde_json::from_slice::<Value>(&self.buffer).ok()?;
-        match self.report(StreamEnd::Eof) {
-            StreamReport {
-                outcome: StreamOutcome::Failed,
-                error_code: Some(code),
-                ..
-            } => Some(code),
+        let body = serde_json::from_slice::<Value>(&self.buffer).ok()?;
+        if let Some(error) = body.get("error").filter(|e| !e.is_null()) {
+            return if self.dialect == UsageDialect::Gemini {
+                gemini_error_code(error)
+            } else {
+                error_code(error)
+            };
+        }
+        if self.dialect != UsageDialect::Gemini {
+            return None;
+        }
+        match gemini_terminal(&body) {
+            Some((StreamOutcome::Failed, code)) => code,
             _ => None,
         }
     }

@@ -628,19 +628,91 @@ pub enum RefreshError {
     Failed(String),
 }
 
-fn last_refreshes() -> &'static Mutex<std::collections::HashMap<String, i64>> {
-    static LAST: OnceLock<Mutex<std::collections::HashMap<String, i64>>> = OnceLock::new();
-    LAST.get_or_init(Default::default)
+/// Per account: when its model list was last sent for, and whether a read is in progress.
+#[derive(Default)]
+struct RefreshState {
+    last_sent_ms: Option<i64>,
+    in_progress: bool,
+}
+
+fn refresh_states() -> &'static Mutex<std::collections::HashMap<String, RefreshState>> {
+    static STATES: OnceLock<Mutex<std::collections::HashMap<String, RefreshState>>> =
+        OnceLock::new();
+    STATES.get_or_init(Default::default)
+}
+
+/// Serializes catalog merges with their publication to the pool, so two reads never drop each
+/// other's additions or publish out of order.
+fn catalog_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(Default::default)
+}
+
+/// Clears an account's in-progress mark however its read ends, cancellation included.
+struct InProgress(String);
+
+impl Drop for InProgress {
+    fn drop(&mut self) {
+        if let Some(state) = refresh_states().lock().unwrap().get_mut(&self.0) {
+            state.in_progress = false;
+        }
+    }
+}
+
+/// How long one whole read (token and model list) may take.
+pub const REFRESH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
+
+fn eligible_now(
+    state: &crate::proxy::AppState,
+    backend: &dyn Backend,
+    account_id: &str,
+) -> Result<Account, RefreshError> {
+    if !backend.accepts_client(&HeaderMap::new(), &Value::Null) {
+        return Err(RefreshError::Paused);
+    }
+    let account = state
+        .store
+        .get_account(account_id)
+        .ok_or(RefreshError::NotEligible)?;
+    if account.backend != BackendId::Antigravity
+        || !matches!(account.status, AccountStatus::Healthy | AccountStatus::Cooling)
+    {
+        return Err(RefreshError::NotEligible);
+    }
+    Ok(account)
+}
+
+/// Marks an account refused by Google, in the store whether or not the pool holds it yet, and
+/// in the pool when it does, and counts the refusal toward the breaker.
+fn refuse_account(state: &crate::proxy::AppState, backend: &dyn Backend, account: &Account) {
+    let _ = backend.stream_failure_outcome("permission_denied", now_ms());
+    backend.account_refused(&account.id);
+    state
+        .store
+        .update_account_status(&account.id, AccountStatus::AuthError, 0);
+    state
+        .pool
+        .lock()
+        .unwrap()
+        .set_status(&account.id, AccountStatus::AuthError, 0);
+    crate::logging::log_account_state(
+        &account.id,
+        Some(&account.label),
+        "auth_error",
+        "Google refused the model list (403)",
+    );
 }
 
 /// @cc [owner:ghuntley,label:pool] antigravity-refresh-quota
-/// `refresh_quota` MUST read one Antigravity account's model list and quota, and only when the
-/// breaker admits requests (else `Paused`), the account, read again from the store, is healthy
-/// or cooling (else `NotEligible`), and its last read is at least `MIN_REFRESH_INTERVAL_MS` old
-/// (else `TooSoon`, without a call). On success it MUST store the view for the admin UI, add the
-/// models to the catalog and cool, on that account only, each model it has exhausted or does
-/// not list. A 403 MUST refuse the account and count toward the breaker (`Refused`); every other
-/// failure, including a `CONTROL_TIMEOUT`, MUST change nothing.
+/// `refresh_quota` MUST read one Antigravity account's model list and quota only when, both on
+/// entry and again right before the call (after the token wait), the breaker admits requests
+/// (else `Paused`) and the account, read from the store, is healthy or cooling (else
+/// `NotEligible`); never while another read of it is in progress or within
+/// `MIN_REFRESH_INTERVAL_MS` of its last call, measured at the call (else `TooSoon`, without a
+/// call); and within `REFRESH_TIMEOUT` overall. On success it MUST store the view, merge the
+/// models into the catalog and publish it under one lock, and cool on each account the catalog
+/// models that account did not list at its last read. A 403 MUST mark the account refused in the
+/// store (whether or not the pool holds it) and in the pool, and count toward the breaker.
 pub async fn refresh_quota(
     state: &crate::proxy::AppState,
     account_id: &str,
@@ -648,55 +720,47 @@ pub async fn refresh_quota(
     let Some(backend) = state.backends.get(&BackendId::Antigravity).cloned() else {
         return Err(RefreshError::NotEligible);
     };
-    if !backend.accepts_client(&HeaderMap::new(), &Value::Null) {
-        return Err(RefreshError::Paused);
-    }
-    let Some(account) = state.store.get_account(account_id) else {
-        return Err(RefreshError::NotEligible);
-    };
-    if account.backend != BackendId::Antigravity
-        || !matches!(account.status, AccountStatus::Healthy | AccountStatus::Cooling)
-    {
-        return Err(RefreshError::NotEligible);
-    }
-    {
-        let mut last = last_refreshes().lock().unwrap();
+    eligible_now(state, &*backend, account_id)?;
+    let _guard = {
+        let mut states = refresh_states().lock().unwrap();
         let now = now_ms();
-        if let Some(previous) = last.get(account_id).copied()
-            && now.saturating_sub(previous) < MIN_REFRESH_INTERVAL_MS
-        {
-            return Err(RefreshError::TooSoon(MIN_REFRESH_INTERVAL_MS - (now - previous)));
+        states.retain(|_, s| {
+            s.in_progress || s.last_sent_ms.is_some_and(|t| now - t < MIN_REFRESH_INTERVAL_MS)
+        });
+        let entry = states.entry(account_id.to_string()).or_default();
+        if entry.in_progress {
+            return Err(RefreshError::TooSoon(MIN_REFRESH_INTERVAL_MS));
         }
-        last.insert(account_id.to_string(), now);
-    }
-    let token = state
-        .tokens
-        .access_token(&account)
+        if let Some(sent) = entry.last_sent_ms
+            && now.saturating_sub(sent) < MIN_REFRESH_INTERVAL_MS
+        {
+            return Err(RefreshError::TooSoon(MIN_REFRESH_INTERVAL_MS - (now - sent)));
+        }
+        entry.in_progress = true;
+        InProgress(account_id.to_string())
+    };
+    let read = async {
+        let account = eligible_now(state, &*backend, account_id)?;
+        let token = state
+            .tokens
+            .access_token(&account)
+            .await
+            .map_err(|e| RefreshError::Failed(e.to_string()))?;
+        // The account may have been refused, or the breaker tripped, during the token wait.
+        let account = eligible_now(state, &*backend, account_id)?;
+        let client = backend.http_client(&account).unwrap_or_else(hub_control_client);
+        if let Some(entry) = refresh_states().lock().unwrap().get_mut(account_id) {
+            entry.last_sent_ms = Some(now_ms());
+        }
+        let fetched = fetch_available_models(&client, &token, &account_project(&account)).await;
+        Ok::<_, RefreshError>((account, fetched))
+    };
+    let (account, fetched) = tokio::time::timeout(REFRESH_TIMEOUT, read)
         .await
-        .map_err(|e| RefreshError::Failed(e.to_string()))?;
-    let client = backend.http_client(&account).unwrap_or_else(hub_control_client);
-    let fetched = tokio::time::timeout(
-        CONTROL_TIMEOUT,
-        fetch_available_models(&client, &token, &account_project(&account)),
-    )
-    .await
-    .map_err(|_| RefreshError::Failed("model list timed out".into()))?;
+        .map_err(|_| RefreshError::Failed("model list timed out".into()))??;
     match fetched {
         Err(AuthError::Status(403)) => {
-            if let Some(outcome) = backend.stream_failure_outcome("permission_denied", now_ms()) {
-                backend.account_refused(&account.id);
-                let mut pool = state.pool.lock().unwrap();
-                if let Some(status) = pool.report(&account.id, outcome) {
-                    let reset_at = pool.account(&account.id).map(|a| a.reset_at).unwrap_or(0);
-                    state.store.update_account_status(&account.id, status, reset_at);
-                }
-            }
-            crate::logging::log_account_state(
-                &account.id,
-                Some(&account.label),
-                "auth_error",
-                "Google refused the model list (403)",
-            );
+            refuse_account(state, &*backend, &account);
             Err(RefreshError::Refused)
         }
         Err(e) => Err(RefreshError::Failed(e.to_string())),
@@ -705,12 +769,38 @@ pub async fn refresh_quota(
                 account.id.clone(),
                 usage_view(&models, account.plan.as_deref()),
             );
+            let _catalog = catalog_lock().lock().unwrap();
             let ids = merge_catalog(&state.store, &models);
-            let cooled = quota_cooldowns(&models, &ids, now_ms(), ABSENT_MODEL_COOLDOWN_MS);
+            let now = now_ms();
+            let exhausted = quota_cooldowns(&models, &[], now, ABSENT_MODEL_COOLDOWN_MS);
+            // Every account read so far (its last model list is its stored view) is cooled for
+            // the catalog models it did not list, so a model that a later read adds is covered.
+            let listed: Vec<(String, std::collections::HashSet<String>)> = state
+                .observations
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, view)| view.get("kind").and_then(Value::as_str) == Some("antigravity"))
+                .map(|(id, view)| {
+                    let models = view
+                        .get("models")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|m| m.get("id").and_then(Value::as_str).map(str::to_string))
+                        .collect();
+                    (id.clone(), models)
+                })
+                .collect();
             let mut pool = state.pool.lock().unwrap();
-            pool.set_catalog(BackendId::Antigravity, ids);
-            for (model, until) in cooled {
+            pool.set_catalog(BackendId::Antigravity, ids.clone());
+            for (model, until) in exhausted {
                 pool.report_model_quota(&account.id, &model, until);
+            }
+            for (other, its_models) in &listed {
+                for model in ids.iter().filter(|m| !its_models.contains(*m)) {
+                    pool.report_model_quota(other, model, now.saturating_add(ABSENT_MODEL_COOLDOWN_MS));
+                }
             }
             Ok(models.len())
         }
@@ -1015,6 +1105,36 @@ fn call_ref(part: &Value, key: &str) -> Option<(String, String)> {
     Some((id, name))
 }
 
+/// @cc [owner:ghuntley,label:proxy] antigravity-response-names
+/// `repair_response_names` MUST give a `functionResponse` whose name is missing, blank or
+/// `unknown` the name of the earlier `functionCall` with the same id, as CLIProxyAPI's
+/// `repairAntigravityGeminiFunctionResponseNames` does, and MUST leave every other part as it is.
+pub fn repair_response_names(contents: &mut [Value]) {
+    let mut names: std::collections::HashMap<String, String> = Default::default();
+    for content in contents.iter_mut() {
+        let Some(parts) = content.get_mut("parts").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for part in parts.iter_mut() {
+            if let Some((id, name)) = call_ref(part, "functionCall")
+                && !id.is_empty()
+                && !name.is_empty()
+            {
+                names.insert(id, name);
+            } else if let Some(response) = part.get_mut("functionResponse").and_then(Value::as_object_mut)
+            {
+                let id = response.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
+                let name = response.get("name").and_then(Value::as_str).unwrap_or_default();
+                if (name.trim().is_empty() || name == "unknown")
+                    && let Some(real) = names.get(&id)
+                {
+                    response.insert("name".into(), Value::String(real.clone()));
+                }
+            }
+        }
+    }
+}
+
 /// @cc [owner:ghuntley,label:proxy] antigravity-tool-results
 /// `normalize_tool_results` MUST give the Hub's shape to tool results, as CLIProxyAPI does: in a
 /// turn that answers the calls of the turn before it and holds no call itself, the
@@ -1022,6 +1142,7 @@ fn call_ref(part: &Value, key: &str) -> Option<(String, String)> {
 /// unmatched responses after them, other parts last), and a turn whose parts are all
 /// `functionResponse` MUST carry the role `model`. Every other turn MUST stay unchanged.
 pub fn normalize_tool_results(contents: &mut [Value]) {
+    repair_response_names(contents);
     let mut pending: Vec<(String, String)> = Vec::new();
     for content in contents.iter_mut() {
         let Some(parts) = content.get("parts").and_then(Value::as_array).cloned() else {
@@ -1938,6 +2059,12 @@ mod tests {
             json!({"role": "user", "parts": [{"functionResponse": {"name": "third"}}, {"text": "note"}]}),
         ];
         normalize_tool_results(&mut contents);
+        let mut unnamed = vec![
+            json!({"role": "model", "parts": [{"functionCall": {"name": "lookup", "id": "x1"}}]}),
+            json!({"role": "user", "parts": [{"functionResponse": {"name": "unknown", "id": "x1"}}]}),
+        ];
+        normalize_tool_results(&mut unnamed);
+        assert_eq!(unnamed[1]["parts"][0]["functionResponse"]["name"], "lookup");
         assert_eq!(contents[2]["role"], "model");
         assert_eq!(contents[2]["parts"][0]["functionResponse"]["id"], "a");
         assert_eq!(contents[2]["parts"][1]["functionResponse"]["id"], "b");

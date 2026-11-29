@@ -164,3 +164,22 @@ test('every backend shows its monochrome mark before its name, unknown ones only
   assert.equal(context.backendChip(null), '—');
   assert.equal(context.backendChip(undefined), '—');
 });
+
+test('Antigravity quota collapses to one line when every model shares it', () => {
+  const now = Date.UTC(2026, 10, 29);
+  const resets = now + 3 * 3600 * 1000;
+  const shared = { backend: 'antigravity', observation: { models: [
+    { id: 'gemini-4-neon-high', remaining: 0.99, resets_at_ms: resets },
+    { id: 'gemini-4-neon-low', remaining: 0.99, resets_at_ms: resets },
+    { id: 'gemini-3-flash', remaining: 0.99, resets_at_ms: resets },
+  ] } };
+  assert.equal(context.formatModelQuota(shared, now), 'All Gemini models: 99% left, renews in 3h 0m');
+  const split = { backend: 'antigravity', observation: { models: [
+    { id: 'gemini-4-neon-high', remaining: 0.4, resets_at_ms: resets },
+    { id: 'gemini-4-neon-xhigh', remaining: 0.4, resets_at_ms: resets },
+    { id: 'gemini-4-hydrogen-tiered-high', remaining: 1, resets_at_ms: resets },
+  ] } };
+  assert.equal(context.formatModelQuota(split, now),
+    'gemini-4-neon: 40% left, renews in 3h 0m\ngemini-4-hydrogen: 100% left, renews in 3h 0m');
+  assert.equal(context.formatModelQuota({ backend: 'codex' }, now), '');
+});

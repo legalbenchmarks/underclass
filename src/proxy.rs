@@ -799,8 +799,22 @@ async fn attempt_account(
     };
     let label = Some(account.label.as_str());
 
+    // One wait budget for the slot and the send time together.
+    let admission_deadline = backend
+        .admission()
+        .map(|a| now_ms().saturating_add(a.max_wait_ms.max(0)))
+        .unwrap_or(i64::MAX);
     match backend.admission() {
-        Some(admission) => match admit(state, &*backend, &selection.account_id, model, admission).await {
+        Some(admission) => match admit(
+            state,
+            &*backend,
+            &selection.account_id,
+            model,
+            admission,
+            admission_deadline,
+        )
+        .await
+        {
             Admit::Admitted => {}
             Admit::Ineligible => return Attempt::Failover(None),
             Admit::TimedOut => {
@@ -898,23 +912,36 @@ async fn attempt_account(
         .http_client(&account)
         .unwrap_or_else(|| state.client.clone());
     if let Some(admission) = backend.admission() {
-        if !pace_dispatch(&selection.account_id, admission).await {
-            tracing::warn!(request_id = %request_id, backend = %selection.backend.as_str(), "admission.pacing_timed_out");
-            drop(guard);
-            return Attempt::Respond(attach_request_id(
-                error_response(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "this subscription is at its request rate limit; retry shortly",
-                    "admission_timeout",
-                ),
-                request_id,
-            ));
-        }
-        // The account may have been refused, cooled for the model, or the breaker may have
-        // tripped while this request waited for its slot, its token or its send time.
-        if !still_eligible(state, &*backend, &selection.account_id, model) {
-            drop(guard);
-            return Attempt::Failover(None);
+        // The grant re-checks eligibility (the account may have been refused, cooled for the
+        // model, or the breaker tripped while this request waited for its slot or its token),
+        // and nothing that can block stands between the grant and the send below.
+        match pace_dispatch(
+            state,
+            &*backend,
+            &selection.account_id,
+            model,
+            admission.min_interval_ms,
+            admission_deadline,
+        )
+        .await
+        {
+            Admit::Admitted => {}
+            Admit::Ineligible => {
+                drop(guard);
+                return Attempt::Failover(None);
+            }
+            Admit::TimedOut => {
+                tracing::warn!(request_id = %request_id, backend = %selection.backend.as_str(), "admission.pacing_timed_out");
+                drop(guard);
+                return Attempt::Respond(attach_request_id(
+                    error_response(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        "this subscription is at its request rate limit; retry shortly",
+                        "admission_timeout",
+                    ),
+                    request_id,
+                ));
+            }
         }
     }
     let mut response = match client
@@ -1462,27 +1489,25 @@ fn still_eligible(
 /// @cc [owner:ghuntley,label:proxy] admission-hard-limit
 /// `admit` MUST acquire the account's in-flight slot only while it holds fewer than
 /// `max_inflight` requests, checking and acquiring under the pool lock so two requests never
-/// both take the last slot. Before every check it MUST confirm the account is still eligible
-/// (`still_eligible`), else return `Ineligible` without a slot, and it MUST NOT grant a slot once
-/// `max_wait_ms` has passed, judged by the time read while holding the lock. No lock is held
-/// across an await.
+/// both take the last slot. Before every grant, the first included, it MUST confirm the account
+/// is still eligible (`still_eligible`), else return `Ineligible` without a slot, and MUST
+/// return `TimedOut` without a slot once `deadline` has passed, judged by the time read while
+/// holding the lock. No lock is held across an await.
 async fn admit(
     state: &Arc<AppState>,
     backend: &dyn crate::provider::Backend,
     account_id: &str,
     model: &str,
     admission: crate::provider::Admission,
+    deadline: i64,
 ) -> Admit {
-    let deadline = now_ms().saturating_add(admission.max_wait_ms.max(0));
-    let mut first = true;
     loop {
         if !still_eligible(state, backend, account_id, model) {
             return Admit::Ineligible;
         }
         {
             let mut pool = state.pool.lock().unwrap();
-            let now = now_ms();
-            if !first && now > deadline {
+            if now_ms() > deadline {
                 return Admit::TimedOut;
             }
             let inflight = pool.accounts.get(account_id).map(|a| a.inflight).unwrap_or(0);
@@ -1491,36 +1516,45 @@ async fn admit(
                 return Admit::Admitted;
             }
         }
-        first = false;
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
 }
 
 /// @cc [owner:ghuntley,label:proxy] admission-dispatch-spacing
-/// `pace_dispatch` MUST let a request send only when at least `min_interval_ms` have passed
-/// since the account's last send, recording the send time at the moment it grants it, under its
-/// lock, so two requests never send within one interval, however late a sleeping task wakes.
-/// It reserves nothing ahead, so a cancelled wait leaves no trace, MUST NOT hold the lock while
-/// it sleeps, and MUST give up (returning false) after `max_wait_ms`.
-async fn pace_dispatch(account_id: &str, admission: crate::provider::Admission) -> bool {
-    if admission.min_interval_ms <= 0 {
-        return true;
-    }
-    let deadline = now_ms().saturating_add(admission.max_wait_ms.max(0));
+/// `pace_dispatch` MUST grant a send only when the account is still eligible and at least
+/// `min_interval_ms` have passed since its last granted send, checking eligibility first and
+/// then, under the pacing lock, the deadline and the spacing, and recording the grant time under
+/// that lock, so two requests never send within one interval however late a task wakes. The
+/// caller sends right after the grant with no blocking step between. It reserves nothing
+/// ahead, so a cancelled wait leaves no trace, MUST NOT hold a lock while it sleeps, and MUST
+/// return `TimedOut` once `deadline` has passed and `Ineligible` once the account is not.
+async fn pace_dispatch(
+    state: &Arc<AppState>,
+    backend: &dyn crate::provider::Backend,
+    account_id: &str,
+    model: &str,
+    min_interval_ms: i64,
+    deadline: i64,
+) -> Admit {
     loop {
+        if !still_eligible(state, backend, account_id, model) {
+            return Admit::Ineligible;
+        }
         let wait_ms = {
             let mut last = last_dispatches().lock().unwrap();
             let now = now_ms();
+            if now > deadline {
+                return Admit::TimedOut;
+            }
             let previous = last.get(account_id).copied().unwrap_or(i64::MIN / 2);
             let since = now.saturating_sub(previous);
-            if since >= admission.min_interval_ms {
+            if since >= min_interval_ms.max(0) {
                 last.insert(account_id.to_string(), now);
-                return true;
+                // Entries older than a minute can no longer delay anyone.
+                last.retain(|_, at| now.saturating_sub(*at) < 60_000.max(min_interval_ms));
+                return Admit::Admitted;
             }
-            if now > deadline {
-                return false;
-            }
-            admission.min_interval_ms - since
+            min_interval_ms - since
         };
         tokio::time::sleep(std::time::Duration::from_millis(wait_ms.clamp(1, 1_000) as u64)).await;
     }
@@ -1685,6 +1719,97 @@ pub async fn models(State(state): State<Arc<AppState>>) -> Response {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn pacing_state() -> Arc<AppState> {
+        let store = Arc::new(Store::in_memory().unwrap());
+        let mut account = crate::flows::new_account(BackendId::Antigravity, "pace".into());
+        account.id = "acct-pace".into();
+        store.upsert_account(&account);
+        let pool = PoolCore::new(&store, Default::default());
+        let client = reqwest::Client::new();
+        Arc::new(AppState {
+            store: store.clone(),
+            pool: Arc::new(Mutex::new(pool)),
+            tokens: Arc::new(TokenManager::new(store, client.clone())),
+            backends: Arc::new(Default::default()),
+            client: client.clone(),
+            logs: Default::default(),
+            flows: Default::default(),
+            proxy_key: None,
+            ui_token: String::new(),
+            resets: Arc::new(crate::resets::ResetManager::new(client, String::new(), false)),
+            stream_usage_unsupported: Default::default(),
+            observations: Default::default(),
+            stats_retention_days: 1,
+        })
+    }
+
+    struct Open;
+    impl crate::provider::Backend for Open {
+        fn id(&self) -> BackendId {
+            BackendId::Antigravity
+        }
+        fn surfaces(&self) -> &'static [Surface] {
+            &[Surface::Gemini]
+        }
+        fn default_cooldown_ms(&self) -> i64 {
+            0
+        }
+        fn rewrite_url(&self, path: &str, _: &crate::models::Account) -> String {
+            path.into()
+        }
+        fn inject_headers(
+            &self,
+            _: &crate::models::Account,
+            _: &str,
+            _: Option<&str>,
+            _: &Value,
+            _: &HeaderMap,
+            _: &mut HeaderMap,
+        ) {
+        }
+    }
+
+    #[tokio::test]
+    async fn pacing_spaces_sends_and_honours_one_deadline() {
+        let state = pacing_state();
+        let far = now_ms() + 60_000;
+        assert!(matches!(
+            pace_dispatch(&state, &Open, "acct-pace", "m", 10_000, far).await,
+            Admit::Admitted
+        ));
+        // The next send would have to wait 10 s, but the deadline is 200 ms away.
+        let soon = now_ms() + 200;
+        let started = std::time::Instant::now();
+        assert!(matches!(
+            pace_dispatch(&state, &Open, "acct-pace", "m", 10_000, soon).await,
+            Admit::TimedOut
+        ));
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        // An expired deadline grants nothing, not even on the first check.
+        assert!(matches!(
+            admit(
+                &state,
+                &Open,
+                "acct-pace",
+                "m",
+                crate::provider::Admission { max_inflight: 2, min_interval_ms: 0, max_wait_ms: 0 },
+                now_ms() - 1,
+            )
+            .await,
+            Admit::TimedOut
+        ));
+        // A refused account is never granted.
+        state
+            .pool
+            .lock()
+            .unwrap()
+            .set_status("acct-pace", AccountStatus::AuthError, 0);
+        assert!(matches!(
+            pace_dispatch(&state, &Open, "acct-pace", "m", 0, far).await,
+            Admit::Ineligible
+        ));
+    }
 
     #[test]
     fn sticky_key_from_body_cache_key() {

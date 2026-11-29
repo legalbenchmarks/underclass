@@ -384,19 +384,32 @@ function formatMonthly(account, now = Date.now()) {
 }
 
 // @cc [owner:ghuntley,label:ui] antigravity-model-quota
-// An Antigravity account's per-model quota MUST show one line per model with its percent left
-// and renewal; a model with unknown quota MUST read as unknown, and other backends yield ''.
+// An Antigravity account's quota MUST show one line per distinct (remaining, renewal) pair: when
+// every model shares it, a single "All Gemini models" line; otherwise one line per group, naming
+// each model family once (thinking-level suffixes such as -low or -xhigh removed). Unknown quota
+// MUST read as unknown, and other backends yield ''.
+function modelFamily(id) {
+  return String(id).replace(/-(tiered-)?(minimal|low|medium|high|xhigh|sonar|tiered)$/, '');
+}
 function formatModelQuota(account, now = Date.now()) {
   if (account.backend !== 'antigravity') return '';
   const models = account.observation?.models;
   if (!Array.isArray(models) || models.length === 0) return '';
-  return models.map(m => {
-    const left = typeof m.remaining === 'number'
-      ? Math.round(Math.max(0, Math.min(1, m.remaining)) * 100) + '% left'
+  const groups = new Map();
+  for (const m of models) {
+    const key = `${m.remaining ?? 'unknown'}|${m.resets_at_ms ?? ''}`;
+    if (!groups.has(key)) groups.set(key, { remaining: m.remaining, resets: m.resets_at_ms, families: new Set() });
+    groups.get(key).families.add(modelFamily(m.id));
+  }
+  const line = (g, name) => {
+    const left = typeof g.remaining === 'number'
+      ? Math.round(Math.max(0, Math.min(1, g.remaining)) * 100) + '% left'
       : 'unknown';
-    const renew = m.resets_at_ms ? ', ' + formatRenewal(m.resets_at_ms, now).toLowerCase() : '';
-    return `${m.id}: ${left}${renew}`;
-  }).join('\n');
+    const renew = g.resets ? ', ' + formatRenewal(g.resets, now).toLowerCase() : '';
+    return `${name}: ${left}${renew}`;
+  };
+  if (groups.size === 1) return line([...groups.values()][0], 'All Gemini models');
+  return [...groups.values()].map(g => line(g, [...g.families].join(', '))).join('\n');
 }
 
 // The weekly cell; model-scoped windows (such as Fable), the OpenCode Go month and the

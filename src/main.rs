@@ -792,7 +792,8 @@ async fn poll_antigravity_quota(state: &Arc<proxy::AppState>) {
                 return;
             }
             Err(antigravity::RefreshError::Failed(message)) => {
-                tracing::debug!(account = %id, message = %message, "antigravity.quota_poll_skipped");
+                let label = state.store.get_account(&id).map(|a| a.label);
+                logging::log_account_state(&id, label.as_deref(), "quota_poll_failed", &message);
             }
             _ => {}
         }

@@ -59,8 +59,14 @@ async fn mock_hub(
             .unwrap()
     };
     if method.ends_with("fetchAvailableModels") {
+        let model = |id: &str| (id.to_string(), serde_json::json!({"maxTokens": 1048576, "maxOutputTokens": 65536,
+            "quotaInfo": {"remainingFraction": 0.5, "resetTime": "2099-01-01T00:00:00Z"}}));
         return match token.as_str() {
-            "tok-models-403" => (http::StatusCode::FORBIDDEN, "forbidden").into_response(),
+            "tok-models-403" | "tok-fresh-403" => (http::StatusCode::FORBIDDEN, "forbidden").into_response(),
+            "tok-models-a" => axum::Json(serde_json::json!({"models":
+                serde_json::Map::from_iter([model("gemini-4-neon-high")])})).into_response(),
+            "tok-models-b" => axum::Json(serde_json::json!({"models":
+                serde_json::Map::from_iter([model("gemini-4-neon-high"), model("gemini-4-carbon-high")])})).into_response(),
             _ => axum::Json(serde_json::json!({"models": {
                 "gemini-4-neon-high": {"displayName": "Gemini 4 Neon", "maxTokens": 1048576, "maxOutputTokens": 262144,
                     "quotaInfo": {"remainingFraction": 0.75, "resetTime": "2099-01-01T00:00:00Z"}}
@@ -506,4 +512,54 @@ async fn quota_refresh_reads_once_a_minute_and_never_a_refused_account() {
         store.get_account("acct-models-403").unwrap().status,
         AccountStatus::AuthError
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_403_on_a_fresh_account_is_saved_as_refused() {
+    use underclass::antigravity::{RefreshError, refresh_quota};
+    mock_upstream();
+    let store = store_with(&[]).await;
+    let (_, state) = spawn_app_with_state(store.clone()).await;
+    // Signed in after the pool was built: the store has it, the pool does not yet.
+    store.upsert_account(&account("acct-fresh", "tok-fresh-403"));
+    assert!(state.pool.lock().unwrap().account("acct-fresh").is_none());
+    assert_eq!(refresh_quota(&state, "acct-fresh").await, Err(RefreshError::Refused));
+    assert_eq!(
+        store.get_account("acct-fresh").unwrap().status,
+        AccountStatus::AuthError,
+        "saved as refused, so the next pool sync cannot admit it"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_another_account_adds_later_is_cooled_on_the_first() {
+    use underclass::antigravity::refresh_quota;
+    mock_upstream();
+    let store = store_with(&[account("acct-grow-a", "tok-models-a"), account("acct-grow-b", "tok-models-b")])
+        .await;
+    let (_, state) = spawn_app_with_state(store.clone()).await;
+    assert_eq!(refresh_quota(&state, "acct-grow-a").await, Ok(1));
+    assert_eq!(refresh_quota(&state, "acct-grow-b").await, Ok(2));
+    let pool = state.pool.lock().unwrap();
+    assert!(
+        pool.model_cooling_until("acct-grow-a", "gemini-4-carbon-high").is_some_and(|u| u > now_ms()),
+        "A does not list carbon, which B added after A was read"
+    );
+    assert!(pool.model_cooling_until("acct-grow-b", "gemini-4-carbon-high").is_none());
+    assert!(pool.serves(BackendId::Antigravity, "gemini-4-carbon-high"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_refreshes_keep_every_accounts_models() {
+    use underclass::antigravity::refresh_quota;
+    mock_upstream();
+    let store = Arc::new(Store::in_memory().unwrap());
+    store.upsert_account(&account("acct-par-a", "tok-models-a"));
+    store.upsert_account(&account("acct-par-b", "tok-models-b"));
+    let (_, state) = spawn_app_with_state(store.clone()).await;
+    let (a, b) = tokio::join!(refresh_quota(&state, "acct-par-a"), refresh_quota(&state, "acct-par-b"));
+    assert!(a.is_ok() && b.is_ok());
+    let ids: Vec<String> = store.catalog(BackendId::Antigravity).into_iter().map(|m| m.id).collect();
+    assert!(ids.contains(&"gemini-4-neon-high".to_string()));
+    assert!(ids.contains(&"gemini-4-carbon-high".to_string()));
 }
