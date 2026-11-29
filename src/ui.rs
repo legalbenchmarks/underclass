@@ -332,8 +332,12 @@ pub async fn delete_account(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> Response {
+    // Under the pool lock, which a re-login also holds while it checks and saves, so a delete
+    // can never land between that check and the save and be undone by it.
+    let mut pool = state.pool.lock().unwrap();
     state.store.delete_account(&id);
-    state.pool.lock().unwrap().remove_account(&id);
+    pool.remove_account(&id);
+    drop(pool);
     StatusCode::NO_CONTENT.into_response()
 }
 
