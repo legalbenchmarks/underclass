@@ -3,6 +3,7 @@
 //! 200 with an in-band `TOS_VIOLATION`, `tok-429` answers a bare 429, `tok-403` answers 403.
 
 use axum::body::Body;
+use futures::StreamExt;
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use std::collections::VecDeque;
@@ -65,6 +66,30 @@ async fn mock_hub(
             "code": 403, "status": "PERMISSION_DENIED",
             "details": [{"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": "TOS_VIOLATION"}]
         }})]),
+        "tok-open-tos" => {
+            // The refusal arrives, then the connection stays open.
+            let event = serde_json::json!({"error": {
+                "code": 403, "status": "PERMISSION_DENIED",
+                "details": [{"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": "TOS_VIOLATION"}]
+            }});
+            let first = futures::stream::once(async move {
+                Ok::<_, std::io::Error>(axum::body::Bytes::from(format!("data: {event}\r\n\r\n")))
+            });
+            Response::builder()
+                .status(200)
+                .header("content-type", "text/event-stream")
+                .body(Body::from_stream(first.chain(futures::stream::pending())))
+                .unwrap()
+        }
+        "tok-busy" => sse(&[serde_json::json!({"error": {"code": 503, "status": "UNAVAILABLE"}})]),
+        "tok-json-tos" => (
+            http::StatusCode::OK,
+            axum::Json(serde_json::json!({"error": {
+                "code": 403, "status": "PERMISSION_DENIED",
+                "details": [{"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": "TOS_VIOLATION"}]
+            }})),
+        )
+            .into_response(),
         "tok-429" => (
             http::StatusCode::TOO_MANY_REQUESTS,
             axum::Json(serde_json::json!({"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "Resource has been exhausted"}})),
@@ -348,4 +373,88 @@ async fn control_plane_actions_and_other_models_never_reach_upstream() {
         !seen().lock().unwrap().iter().any(|(t, ..)| t == "tok-guard"),
         "no request reached the upstream"
     );
+}
+
+fn upstream_calls(token: &str) -> usize {
+    seen().lock().unwrap().iter().filter(|(t, ..)| t == token).count()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_on_an_open_stream_quarantines_before_the_stream_ends() {
+    mock_upstream();
+    let store = store_with(&[account("acct-open", "tok-open-tos")]).await;
+    let base = spawn_app(store.clone()).await;
+    let response = stream(&base, "conv-open").await;
+    assert_eq!(response.status(), 200);
+    // The body never ends; the account must be refused while it is still open.
+    assert!(
+        wait_for_status(&store, "acct-open", AccountStatus::AuthError).await,
+        "quarantined as soon as the refusal is seen"
+    );
+    drop(response);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unavailable_stream_is_not_replayed_on_another_account() {
+    mock_upstream();
+    let store = store_with(&[account("acct-busy-a", "tok-busy"), account("acct-busy-b", "tok-busy")])
+        .await;
+    let base = spawn_app(store.clone()).await;
+    let before = upstream_calls("tok-busy");
+    let response = stream(&base, "conv-busy").await;
+    assert_eq!(response.status(), 200, "the failure reaches the client as it came");
+    assert!(response.text().await.unwrap().contains("UNAVAILABLE"));
+    assert_eq!(upstream_calls("tok-busy") - before, 1, "no replay on the second account");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_in_a_whole_json_body_quarantines_the_account() {
+    mock_upstream();
+    let store = store_with(&[account("acct-json", "tok-json-tos")]).await;
+    let base = spawn_app(store.clone()).await;
+    let response = reqwest::Client::new()
+        .post(format!("{base}/v1beta/models/gemini-4-neon-high:generateContent"))
+        .header("x-goog-api-key", "test-key")
+        .json(&serde_json::json!({"contents": [{"role": "user", "parts": [{"text": "hi"}]}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert!(response.text().await.unwrap().contains("TOS_VIOLATION"));
+    assert!(wait_for_status(&store, "acct-json", AccountStatus::AuthError).await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tool_results_reach_the_hub_in_its_shape() {
+    mock_upstream();
+    let store = store_with(&[account("acct-tools", "tok-ok")]).await;
+    let base = spawn_app(store).await;
+    let response = reqwest::Client::new()
+        .post(format!(
+            "{base}/v1beta/models/gemini-4-neon-high:streamGenerateContent?alt=sse"
+        ))
+        .header("x-goog-api-key", "test-key")
+        .header("x-session-id", "conv-tools")
+        .json(&serde_json::json!({"contents": [
+            {"role": "user", "parts": [{"text": "weather?"}]},
+            {"role": "model", "parts": [{"functionCall": {"name": "a", "id": "1"}}, {"functionCall": {"name": "b", "id": "2"}}]},
+            {"role": "user", "parts": [{"functionResponse": {"name": "b", "id": "2"}}, {"functionResponse": {"name": "a", "id": "1"}}]}
+        ]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let _ = response.text().await;
+    let body = seen()
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|(t, _, _, b)| t == "tok-ok" && b["request"]["contents"].as_array().is_some_and(|c| c.len() == 3))
+        .map(|(_, _, _, b)| b.clone())
+        .unwrap();
+    let turn = &body["request"]["contents"][2];
+    assert_eq!(turn["role"], "model");
+    assert_eq!(turn["parts"][0]["functionResponse"]["id"], "1");
+    assert_eq!(turn["parts"][1]["functionResponse"]["id"], "2");
 }

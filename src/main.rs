@@ -774,29 +774,42 @@ async fn poll_opencode_usage(state: &Arc<proxy::AppState>) {
 }
 
 /// @cc [owner:ghuntley,label:pool] antigravity-quota-poll
-/// `poll_antigravity_quota` MUST, for every Antigravity account that is healthy or cooling (never
-/// a disabled or refused one), read its
+/// `poll_antigravity_quota` MUST, for every Antigravity account that is healthy or cooling when
+/// its turn comes (read again from the store, never a disabled or refused one), and only while
+/// the backend's breaker admits requests, read its
 /// model list and quota (a call that costs no model quota), store the view for the admin UI, add
 /// its models to the backend catalog, and cool each model the account has exhausted or does not
-/// list (`antigravity::quota_cooldowns`) on that account only. A 403 MUST refuse the account and
+/// list (`antigravity::quota_cooldowns`, against the catalog so far) on that account only, at
+/// once, so a later timeout keeps what earlier accounts reported. A 403 MUST refuse the account and
 /// count toward the breaker; every other failure (including a timeout of `CONTROL_TIMEOUT`) MUST
 /// change nothing.
 async fn poll_antigravity_quota(state: &Arc<proxy::AppState>) {
-    let accounts: Vec<models::Account> = state
+    let Some(backend) = state.backends.get(&models::BackendId::Antigravity).cloned() else {
+        return;
+    };
+    let ids: Vec<String> = state
         .store
         .list_accounts()
         .into_iter()
         .filter(|a| a.backend == models::BackendId::Antigravity)
-        // A refused account (`auth_error`, such as a TOS_VIOLATION) gets no further calls.
-        .filter(|a| {
-            matches!(
-                a.status,
-                models::AccountStatus::Healthy | models::AccountStatus::Cooling
-            )
-        })
+        .map(|a| a.id)
         .collect();
-    let mut polled = Vec::new();
-    for account in accounts {
+    for id in ids {
+        // A tripped breaker stops every further call, model-list reads included.
+        if !backend.accepts_client(&http::HeaderMap::new(), &serde_json::Value::Null) {
+            tracing::warn!("antigravity.quota_poll_stopped_by_breaker");
+            return;
+        }
+        // Read the account again before each call: another request may have refused it since.
+        let Some(account) = state.store.get_account(&id) else {
+            continue;
+        };
+        if !matches!(
+            account.status,
+            models::AccountStatus::Healthy | models::AccountStatus::Cooling
+        ) {
+            continue;
+        }
         let token = match state.tokens.access_token(&account).await {
             Ok(token) => token,
             Err(e) => {
@@ -810,10 +823,8 @@ async fn poll_antigravity_quota(state: &Arc<proxy::AppState>) {
             }
         };
         let project = antigravity::account_project(&account);
-        let client = state
-            .backends
-            .get(&models::BackendId::Antigravity)
-            .and_then(|backend| backend.http_client(&account))
+        let client = backend
+            .http_client(&account)
             .unwrap_or_else(antigravity::hub_control_client);
         let fetched = tokio::time::timeout(
             antigravity::CONTROL_TIMEOUT,
@@ -833,16 +844,13 @@ async fn poll_antigravity_quota(state: &Arc<proxy::AppState>) {
             Err(antigravity::AuthError::Status(403)) => {
                 // A refusal of the model list is a refusal of the account: quarantine it and
                 // count it toward the breaker, as a refused request would.
-                if let Some(backend) = state.backends.get(&models::BackendId::Antigravity) {
-                    let now = models::now_ms();
-                    if let Some(outcome) = backend.stream_failure_outcome("permission_denied", now) {
-                        backend.account_refused(&account.id);
-                        let mut pool = state.pool.lock().unwrap();
-                        if let Some(status) = pool.report(&account.id, outcome) {
-                            let reset_at =
-                                pool.account(&account.id).map(|a| a.reset_at).unwrap_or(0);
-                            state.store.update_account_status(&account.id, status, reset_at);
-                        }
+                let now = models::now_ms();
+                if let Some(outcome) = backend.stream_failure_outcome("permission_denied", now) {
+                    backend.account_refused(&account.id);
+                    let mut pool = state.pool.lock().unwrap();
+                    if let Some(status) = pool.report(&account.id, outcome) {
+                        let reset_at = pool.account(&account.id).map(|a| a.reset_at).unwrap_or(0);
+                        state.store.update_account_status(&account.id, status, reset_at);
                     }
                 }
                 logging::log_account_state(
@@ -858,12 +866,15 @@ async fn poll_antigravity_quota(state: &Arc<proxy::AppState>) {
                     antigravity::usage_view(&models, account.plan.as_deref()),
                 );
                 let ids = antigravity::merge_catalog(&state.store, &models);
-                state
-                    .pool
-                    .lock()
-                    .unwrap()
-                    .set_catalog(models::BackendId::Antigravity, ids);
-                polled.push((account, models));
+                // Applied now, account by account, so a later timeout keeps what is known.
+                let now = models::now_ms();
+                let cooled =
+                    antigravity::quota_cooldowns(&models, &ids, now, ABSENT_MODEL_COOLDOWN_MS);
+                let mut pool = state.pool.lock().unwrap();
+                pool.set_catalog(models::BackendId::Antigravity, ids);
+                for (model, until) in cooled {
+                    pool.report_model_quota(&account.id, &model, until);
+                }
             }
             Err(e) => logging::log_account_state(
                 &account.id,
@@ -871,25 +882,6 @@ async fn poll_antigravity_quota(state: &Arc<proxy::AppState>) {
                 "quota_poll_failed",
                 &e.to_string(),
             ),
-        }
-    }
-    // After every account has added its models, so each one is checked against the whole catalog.
-    let catalog: Vec<String> = state
-        .store
-        .catalog(models::BackendId::Antigravity)
-        .into_iter()
-        .map(|m| m.id)
-        .collect();
-    let now = models::now_ms();
-    for (account, models) in polled {
-        for (model, until) in
-            antigravity::quota_cooldowns(&models, &catalog, now, ABSENT_MODEL_COOLDOWN_MS)
-        {
-            state
-                .pool
-                .lock()
-                .unwrap()
-                .report_model_quota(&account.id, &model, until);
         }
     }
 }

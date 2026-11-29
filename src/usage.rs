@@ -608,6 +608,31 @@ impl UsageTap {
         self.saw_output || self.terminal.is_some() || self.committed
     }
 
+    /// @cc [owner:ghuntley,label:accounting] tap-failure-code
+    /// `failure_code` MUST return the code of a failure the body has completely reported so far:
+    /// for a stream, its first terminal event when that is a failure; for a whole body, only when
+    /// `whole_body` is set, the failure `report` would give it at its end if it parses now.
+    pub fn failure_code(&self, whole_body: bool) -> Option<String> {
+        if self.stream {
+            return match &self.terminal {
+                Some((StreamOutcome::Failed, Some(code))) => Some(code.clone()),
+                _ => None,
+            };
+        }
+        if !whole_body || self.overflow || self.buffer.is_empty() {
+            return None;
+        }
+        serde_json::from_slice::<Value>(&self.buffer).ok()?;
+        match self.report(StreamEnd::Eof) {
+            StreamReport {
+                outcome: StreamOutcome::Failed,
+                error_code: Some(code),
+                ..
+            } => Some(code),
+            _ => None,
+        }
+    }
+
     /// The sanitized code of a failure the body reported before any output, if any.
     pub fn failure_before_output(&self) -> Option<&str> {
         match &self.terminal {

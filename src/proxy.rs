@@ -97,15 +97,27 @@ struct RefusalHook {
     pool: Arc<Mutex<PoolCore>>,
     account_id: String,
     label: String,
+    /// The verdict was applied; it is applied at most once per attempt.
+    applied: bool,
+    /// Whether whole (non-streamed) bodies are checked as they arrive. Only backends that
+    /// transform their body set it: their whole body arrives as one chunk, so the check parses
+    /// it once.
+    check_whole_body: bool,
 }
 
 impl RefusalHook {
     /// @cc [owner:ghuntley,label:proxy] body-failure-verdict
-    /// When a 2xx body ends with a failure code, at any point of the body and for streamed and
-    /// whole bodies alike, the backend's `stream_failure_outcome` verdict MUST be applied to the
-    /// account exactly once (status persisted, `account_refused` told on `AuthFailed`); the body
-    /// already sent to the client is never replayed.
-    fn apply(&self, store: &Store, code: &str) {
+    /// When a 2xx body reports a failure code, streamed or whole, the backend's
+    /// `stream_failure_outcome` verdict MUST be applied to the account as soon as the proxy sees
+    /// the complete failure (after the pre-output hold, or after the chunk that completes it),
+    /// and again when the body is dropped only if it was not applied yet: exactly once per
+    /// attempt (status persisted, `account_refused` told on `AuthFailed`). The body already sent
+    /// to the client is never replayed.
+    fn apply(&mut self, store: &Store, code: &str) {
+        if self.applied {
+            return;
+        }
+        self.applied = true;
         let Some(outcome) = self.backend.stream_failure_outcome(code, now_ms()) else {
             return;
         };
@@ -125,6 +137,18 @@ impl RefusalHook {
                 .map(|a| a.reset_at)
                 .unwrap_or(0);
             store.update_account_status(&self.account_id, new_status, reset_at);
+        }
+    }
+}
+
+impl UsageFinish {
+    /// Applies the backend's verdict once the body has reported a complete failure.
+    fn check_refusal(&mut self) {
+        if self.refusal.applied {
+            return;
+        }
+        if let Some(code) = self.tap.failure_code(self.refusal.check_whole_body) {
+            self.refusal.apply(&self.store, &code);
         }
     }
 }
@@ -737,12 +761,13 @@ async fn run(state: Arc<AppState>, req: Request, surface: Surface) -> Response {
 /// or 403, and the first successful upstream response MUST be returned
 /// to the client; a 2xx stream that fails with a capacity code before any output is not successful:
 /// the account MUST be excluded for the rest of the request (without changing its health) and
-/// the next account tried. Upstream error bodies MUST be preserved and
+/// the next account tried, unless the backend opts out (`Backend::replay_on_overload`), in which
+/// case the stream reaches the client as it came. Upstream error bodies MUST be preserved and
 /// returned when every attempt fails (or a 503 `pool_exhausted` error when no upstream response
 /// was ever received). An upstream status for which the backend asks a refresh
 /// (`Backend::refresh_on_status`, 401 and 403 by default) MUST trigger exactly one forced token
 /// refresh and one same-account retry per request; a second such status MUST be classified by the
-/// backend and fail over. A failed refresh MUST fail over and report
+/// backend and fail over when the backend allows it (`Backend::failover_on`). A failed refresh MUST fail over and report
 /// `tokens::refresh_failure_outcome`, so only a rejected credential marks the account
 /// `auth_error`. A non-2xx response the backend does not fail over (`Backend::failover_on`) MUST
 /// be returned to the client as it came.
@@ -873,7 +898,24 @@ async fn attempt_account(
         .http_client(&account)
         .unwrap_or_else(|| state.client.clone());
     if let Some(admission) = backend.admission() {
-        pace_dispatch(&selection.account_id, admission.min_interval_ms).await;
+        if !pace_dispatch(&selection.account_id, admission).await {
+            tracing::warn!(request_id = %request_id, backend = %selection.backend.as_str(), "admission.pacing_timed_out");
+            drop(guard);
+            return Attempt::Respond(attach_request_id(
+                error_response(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "this subscription is at its request rate limit; retry shortly",
+                    "admission_timeout",
+                ),
+                request_id,
+            ));
+        }
+        // The account may have been refused, cooled for the model, or the breaker may have
+        // tripped while this request waited for its slot, its token or its send time.
+        if !still_eligible(state, &*backend, &selection.account_id, model) {
+            drop(guard);
+            return Attempt::Failover(None);
+        }
     }
     let mut response = match client
         .post(&url)
@@ -1158,8 +1200,10 @@ async fn attempt_account(
         let status_code = status;
         let is_stream = usage_is_stream(&outbound_body, content_type.as_bytes())
             || crate::gemini::is_stream_target(target);
+        let transform = backend.response_transform(target, is_stream);
+        let has_transform = transform.is_some();
         let mut stream: futures::stream::BoxStream<'static, reqwest::Result<axum::body::Bytes>> =
-            match backend.response_transform(target, is_stream) {
+            match transform {
                 Some(transform) => transformed(response.bytes_stream(), transform).boxed(),
                 None => response.bytes_stream().boxed(),
             };
@@ -1189,12 +1233,15 @@ async fn attempt_account(
                 pool: state.pool.clone(),
                 account_id: selection.account_id.clone(),
                 label: account.label.clone(),
+                applied: false,
+                check_whole_body: has_transform,
             },
         };
         let mut held: VecDeque<axum::body::Bytes> = VecDeque::new();
         if is_stream {
             hold_until_output(&mut stream, &mut finish, &mut held).await;
         }
+        finish.check_refusal();
         if backend.replay_on_overload()
             && let Some(code) = finish.tap.overload_before_output().map(str::to_string)
         {
@@ -1259,6 +1306,7 @@ async fn attempt_account(
                 match stream.next().await {
                     Some(Ok(chunk)) => {
                         finish.tap.feed(&chunk);
+                        finish.check_refusal();
                         Some((
                             Ok::<_, std::io::Error>(chunk),
                             (stream, guard, finish, held),
@@ -1391,13 +1439,33 @@ enum Admit {
     TimedOut,
 }
 
+/// Whether the account can still take this request: Healthy, not cooling for the model, and
+/// admitted by its backend (for example, a breaker that has not tripped).
+fn still_eligible(
+    state: &Arc<AppState>,
+    backend: &dyn crate::provider::Backend,
+    account_id: &str,
+    model: &str,
+) -> bool {
+    if !backend.accepts_client(&HeaderMap::new(), &Value::Null) {
+        return false;
+    }
+    let now = now_ms();
+    let pool = state.pool.lock().unwrap();
+    pool.account(account_id)
+        .is_some_and(|a| a.status == AccountStatus::Healthy)
+        && !pool
+            .model_cooling_until(account_id, model)
+            .is_some_and(|until| until > now)
+}
+
 /// @cc [owner:ghuntley,label:proxy] admission-hard-limit
 /// `admit` MUST acquire the account's in-flight slot only while it holds fewer than
 /// `max_inflight` requests, checking and acquiring under the pool lock so two requests never
-/// both take the last slot. Before every check it MUST confirm the account is still Healthy, not
-/// cooling for the model, and admitted by the backend (`accepts_client`), else return
-/// `Ineligible` without a slot. Once `max_wait_ms` has passed it MUST return `TimedOut` without
-/// checking again. No lock is held across an await.
+/// both take the last slot. Before every check it MUST confirm the account is still eligible
+/// (`still_eligible`), else return `Ineligible` without a slot, and it MUST NOT grant a slot once
+/// `max_wait_ms` has passed, judged by the time read while holding the lock. No lock is held
+/// across an await.
 async fn admit(
     state: &Arc<AppState>,
     backend: &dyn crate::provider::Backend,
@@ -1408,24 +1476,14 @@ async fn admit(
     let deadline = now_ms().saturating_add(admission.max_wait_ms.max(0));
     let mut first = true;
     loop {
-        let now = now_ms();
-        if !first && now > deadline {
-            return Admit::TimedOut;
-        }
-        first = false;
-        if !backend.accepts_client(&HeaderMap::new(), &Value::Null) {
+        if !still_eligible(state, backend, account_id, model) {
             return Admit::Ineligible;
         }
         {
             let mut pool = state.pool.lock().unwrap();
-            let healthy = pool
-                .account(account_id)
-                .is_some_and(|a| a.status == AccountStatus::Healthy);
-            let cooling = pool
-                .model_cooling_until(account_id, model)
-                .is_some_and(|until| until > now);
-            if !healthy || cooling {
-                return Admit::Ineligible;
+            let now = now_ms();
+            if !first && now > deadline {
+                return Admit::TimedOut;
             }
             let inflight = pool.accounts.get(account_id).map(|a| a.inflight).unwrap_or(0);
             if inflight < admission.max_inflight.max(1) {
@@ -1433,28 +1491,38 @@ async fn admit(
                 return Admit::Admitted;
             }
         }
+        first = false;
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
 }
 
 /// @cc [owner:ghuntley,label:proxy] admission-dispatch-spacing
-/// `pace_dispatch` MUST delay the upstream send until at least `min_interval_ms` have passed
-/// since the account's previous send, reserving the send time under its lock so two requests
-/// never leave in the same interval, and MUST NOT hold the lock while it sleeps.
-async fn pace_dispatch(account_id: &str, min_interval_ms: i64) {
-    if min_interval_ms <= 0 {
-        return;
+/// `pace_dispatch` MUST let a request send only when at least `min_interval_ms` have passed
+/// since the account's last send, recording the send time at the moment it grants it, under its
+/// lock, so two requests never send within one interval, however late a sleeping task wakes.
+/// It reserves nothing ahead, so a cancelled wait leaves no trace, MUST NOT hold the lock while
+/// it sleeps, and MUST give up (returning false) after `max_wait_ms`.
+async fn pace_dispatch(account_id: &str, admission: crate::provider::Admission) -> bool {
+    if admission.min_interval_ms <= 0 {
+        return true;
     }
-    let wait_ms = {
-        let mut last = last_dispatches().lock().unwrap();
-        let now = now_ms();
-        let previous = last.get(account_id).copied().unwrap_or(i64::MIN / 2);
-        let at = now.max(previous.saturating_add(min_interval_ms));
-        last.insert(account_id.to_string(), at);
-        at - now
-    };
-    if wait_ms > 0 {
-        tokio::time::sleep(std::time::Duration::from_millis(wait_ms as u64)).await;
+    let deadline = now_ms().saturating_add(admission.max_wait_ms.max(0));
+    loop {
+        let wait_ms = {
+            let mut last = last_dispatches().lock().unwrap();
+            let now = now_ms();
+            let previous = last.get(account_id).copied().unwrap_or(i64::MIN / 2);
+            let since = now.saturating_sub(previous);
+            if since >= admission.min_interval_ms {
+                last.insert(account_id.to_string(), now);
+                return true;
+            }
+            if now > deadline {
+                return false;
+            }
+            admission.min_interval_ms - since
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(wait_ms.clamp(1, 1_000) as u64)).await;
     }
 }
 

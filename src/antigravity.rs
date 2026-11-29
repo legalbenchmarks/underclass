@@ -898,6 +898,91 @@ fn filter_system(request: &mut Map<String, Value>) -> usize {
     removed
 }
 
+fn call_ref(part: &Value, key: &str) -> Option<(String, String)> {
+    let call = part.get(key)?;
+    let id = call.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
+    let name = call.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
+    Some((id, name))
+}
+
+/// @cc [owner:ghuntley,label:proxy] antigravity-tool-results
+/// `normalize_tool_results` MUST give the Hub's shape to tool results, as CLIProxyAPI does: in a
+/// turn that answers the calls of the turn before it and holds no call itself, the
+/// `functionResponse` parts MUST follow the order of those calls (matched by id, else by name;
+/// unmatched responses after them, other parts last), and a turn whose parts are all
+/// `functionResponse` MUST carry the role `model`. Every other turn MUST stay unchanged.
+pub fn normalize_tool_results(contents: &mut [Value]) {
+    let mut pending: Vec<(String, String)> = Vec::new();
+    for content in contents.iter_mut() {
+        let Some(parts) = content.get("parts").and_then(Value::as_array).cloned() else {
+            pending.clear();
+            continue;
+        };
+        if parts.is_empty() {
+            pending.clear();
+            continue;
+        }
+        let calls: Vec<(String, String)> = parts
+            .iter()
+            .filter_map(|p| call_ref(p, "functionCall"))
+            .collect();
+        let responses: Vec<(usize, (String, String))> = parts
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| call_ref(p, "functionResponse").map(|r| (i, r)))
+            .collect();
+        let has_other = parts.len() > calls.len() + responses.len();
+        if !calls.is_empty() && responses.is_empty() {
+            pending = calls;
+            continue;
+        }
+        if responses.is_empty() {
+            if has_other {
+                pending.clear();
+            }
+            continue;
+        }
+        if !calls.is_empty() {
+            pending.clear();
+            continue;
+        }
+        if !pending.is_empty() {
+            let mut used = vec![false; responses.len()];
+            let mut ordered: Vec<Value> = Vec::with_capacity(parts.len());
+            for (call_id, call_name) in &pending {
+                if let Some(k) = responses.iter().enumerate().position(|(k, (_, (id, name)))| {
+                    !used[k]
+                        && ((!call_id.is_empty() && id == call_id)
+                            || (call_id.is_empty() && !call_name.is_empty() && name == call_name))
+                }) {
+                    used[k] = true;
+                    ordered.push(parts[responses[k].0].clone());
+                }
+            }
+            for (k, (index, _)) in responses.iter().enumerate() {
+                if !used[k] {
+                    ordered.push(parts[*index].clone());
+                }
+            }
+            let response_indexes: Vec<usize> = responses.iter().map(|(i, _)| *i).collect();
+            for (i, part) in parts.iter().enumerate() {
+                if !response_indexes.contains(&i) {
+                    ordered.push(part.clone());
+                }
+            }
+            if let Some(obj) = content.as_object_mut() {
+                obj.insert("parts".into(), Value::Array(ordered));
+            }
+        }
+        pending.clear();
+        if !has_other && content.get("role").and_then(Value::as_str) != Some("model")
+            && let Some(obj) = content.as_object_mut()
+        {
+            obj.insert("role".into(), Value::String("model".into()));
+        }
+    }
+}
+
 /// Everything `wrap_request` needs besides the client's body.
 pub struct EnvelopeInput<'a> {
     pub project: &'a str,
@@ -950,6 +1035,9 @@ pub fn wrap_request(client_body: &Value, input: &EnvelopeInput<'_>) -> (Value, u
     {
         config.remove("maxOutputTokens");
         config.remove("max_output_tokens");
+    }
+    if let Some(Value::Array(contents)) = request.get_mut("contents") {
+        normalize_tool_results(contents);
     }
     let removed = if input.identity_filter {
         filter_system(&mut request)
@@ -1722,6 +1810,32 @@ mod tests {
         let (off, removed) = wrap_request(&client, &input(&session, false, None));
         assert_eq!(removed, 0);
         assert_eq!(off["request"]["systemInstruction"]["parts"][0]["text"], text);
+    }
+
+    #[test]
+    fn tool_results_take_the_hub_shape() {
+        let mut contents = vec![
+            json!({"role": "user", "parts": [{"text": "go"}]}),
+            json!({"role": "model", "parts": [
+                {"functionCall": {"name": "first", "id": "a"}},
+                {"functionCall": {"name": "second", "id": "b"}}
+            ]}),
+            json!({"role": "user", "parts": [
+                {"functionResponse": {"name": "second", "id": "b"}},
+                {"functionResponse": {"name": "first", "id": "a"}}
+            ]}),
+            json!({"role": "model", "parts": [{"functionCall": {"name": "third"}}]}),
+            json!({"role": "user", "parts": [{"functionResponse": {"name": "third"}}, {"text": "note"}]}),
+        ];
+        normalize_tool_results(&mut contents);
+        assert_eq!(contents[2]["role"], "model");
+        assert_eq!(contents[2]["parts"][0]["functionResponse"]["id"], "a");
+        assert_eq!(contents[2]["parts"][1]["functionResponse"]["id"], "b");
+        assert_eq!(contents[4]["role"], "user", "a turn with other parts keeps its role");
+        assert_eq!(contents[4]["parts"][0]["functionResponse"]["name"], "third");
+        assert_eq!(contents[4]["parts"][1]["text"], "note");
+        assert_eq!(contents[0]["role"], "user");
+        assert_eq!(contents[1]["role"], "model");
     }
 
     #[test]

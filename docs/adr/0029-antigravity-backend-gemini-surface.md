@@ -99,8 +99,10 @@ Pooling these accounts is the operator's decision and risk; this backend cannot 
 - Thought signatures pass through. After a failover to another account the next turn carries a
   signature from the first account; whether Google accepts it is not tested.
 - Per-model cooling is in memory: a restart forgets it, and the next 404 or 429 sets it again.
-- Tool-result turns keep the client's role (`user`); CLIProxyAPI's tests do not show the Hub
-  rewriting it, and a live tool round trip with `user` worked.
+- Tool-result turns take the Hub's shape, as CLIProxyAPI does
+  (`normalizeAntigravityGeminiFunctionResponseRoles`, asserted in its tests): a turn of only
+  `functionResponse` parts gets the role `model`, and parallel results follow the order of their
+  calls.
 - reqwest sends `Accept: */*` on every request and cannot be told not to; the proxy's own
   `Accept` is removed for this backend.
 - Not built: a per-account outbound proxy (1 to 2 accounts per IP is the operators' advice), the
