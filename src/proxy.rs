@@ -1625,10 +1625,13 @@ fn observe_response(
     );
 }
 
-/// Reloads one account from the store into the pool, keeping its in-flight count.
+/// Reloads one account from the store into the pool, keeping its in-flight count. The store is
+/// read under the pool lock, which every status writer holds while it persists, so a refusal
+/// saved meanwhile cannot be replaced by an older snapshot.
 fn sync_account_from_store(state: &Arc<AppState>, account_id: &str) {
+    let mut pool = state.pool.lock().unwrap();
     if let Some(account) = state.store.get_account(account_id) {
-        state.pool.lock().unwrap().sync_account(account);
+        pool.sync_account(account);
     }
 }
 

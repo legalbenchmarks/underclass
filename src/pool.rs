@@ -475,7 +475,7 @@ impl PoolCore {
     /// refused or disabled account leaves that state only through the operator (enable,
     /// re-login), never through a late report of another request.
     pub fn report(&mut self, account_id: &str, outcome: Outcome) -> Option<AccountStatus> {
-        if matches!(outcome, Outcome::AuthFailed) && self.accounts.contains_key(account_id) {
+        if matches!(outcome, Outcome::AuthFailed) {
             self.count_refusal(account_id);
         }
         let state = self.accounts.get_mut(account_id)?;

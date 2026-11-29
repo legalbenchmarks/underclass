@@ -842,8 +842,17 @@ async fn refresh_claude_plans(state: &Arc<proxy::AppState>) {
 ///
 /// Codex plans come from the stored access token's claims, which the daily scheduled rotation
 /// keeps current even while the account is disabled.
+/// @cc [owner:ghuntley,label:pool] plan-gate-under-pool-lock
+/// `enforce_plan_gates` MUST read each account, decide its plan gate and persist the result while
+/// holding the pool lock, so a refusal saved meanwhile is seen, and never overwritten, by the
+/// gate's decision.
 fn enforce_plan_gates(state: &Arc<proxy::AppState>) {
-    for account in state.store.list_accounts() {
+    let ids: Vec<String> = state.store.list_accounts().into_iter().map(|a| a.id).collect();
+    for id in ids {
+        let mut pool = state.pool.lock().unwrap();
+        let Some(account) = state.store.get_account(&id) else {
+            continue;
+        };
         let (status, reason, event) = match account.plan_gate() {
             Some(models::PlanGate::Disable) => (
                 models::AccountStatus::Disabled,
@@ -856,11 +865,8 @@ fn enforce_plan_gates(state: &Arc<proxy::AppState>) {
         let plan = account.plan_label().unwrap_or_default();
         state.store.update_account_status(&account.id, status, 0);
         state.store.set_disabled_reason(&account.id, reason);
-        state
-            .pool
-            .lock()
-            .unwrap()
-            .set_status(&account.id, status, 0);
+        pool.set_status(&account.id, status, 0);
+        drop(pool);
         logging::log_account_state(
             &account.id,
             Some(&account.label),

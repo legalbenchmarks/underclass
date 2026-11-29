@@ -1491,3 +1491,16 @@ fn test_refusal_generation_counts_every_refusal(tc: TestCase) {
         assert_eq!(built.core.refusal_generation(&id), expected);
     }
 }
+
+#[hegel::test]
+fn test_refusals_count_even_for_an_account_the_pool_no_longer_holds(tc: TestCase) {
+    let mut built = build(2, 2);
+    let id = built.accounts[0].clone();
+    let before = built.core.refusal_generation(&id);
+    built.core.remove_account(&id);
+    let refusals: usize = tc.draw(gs::integers::<usize>().min_value(1).max_value(5));
+    for _ in 0..refusals {
+        built.core.report(&id, Outcome::AuthFailed);
+    }
+    assert_eq!(built.core.refusal_generation(&id), before + refusals as u64);
+}

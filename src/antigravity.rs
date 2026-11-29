@@ -999,12 +999,17 @@ once with it, then sign in again"
                 "the Antigravity breaker has tripped; nothing was saved".into(),
             ));
         }
-        if let (Some(id), Some(at_start)) = (flow.replace_account.as_deref(), refusals_at_start)
-            && pool.refusal_generation(id) != at_start
-        {
-            return Err(AuthError::Failed(
-                "Google refused this account while it was signing in; nothing was saved".into(),
-            ));
+        if let (Some(id), Some(at_start)) = (flow.replace_account.as_deref(), refusals_at_start) {
+            if pool.refusal_generation(id) != at_start {
+                return Err(AuthError::Failed(
+                    "Google refused this account while it was signing in; nothing was saved".into(),
+                ));
+            }
+            if store.get_account(id).is_none() {
+                return Err(AuthError::Failed(
+                    "this account was removed while it was signing in; nothing was saved".into(),
+                ));
+            }
         }
         store.upsert_account(&account);
         if pool.account(&account.id).is_some() {
