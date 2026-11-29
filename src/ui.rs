@@ -300,6 +300,40 @@ pub async fn submit_flow_code(
     }
 }
 
+/// Reads one Antigravity account's model list and quota now, for the admin UI's refresh button.
+pub async fn refresh_quota(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+    use crate::antigravity::RefreshError;
+    match crate::antigravity::refresh_quota(&state, &id).await {
+        Ok(models) => Json(json!({ "status": "refreshed", "models": models })).into_response(),
+        Err(RefreshError::TooSoon(ms)) => (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({ "error": "too_soon", "retry_after_ms": ms,
+                "message": format!("this account was read less than a minute ago; try again in {}s", (ms + 999) / 1000) })),
+        )
+            .into_response(),
+        Err(RefreshError::Paused) => (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "paused", "message": "the Antigravity breaker has tripped; restart the server after checking the log" })),
+        )
+            .into_response(),
+        Err(RefreshError::NotEligible) => (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "not_eligible", "message": "only healthy or cooling Antigravity accounts are read" })),
+        )
+            .into_response(),
+        Err(RefreshError::Refused) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": "refused", "message": "Google refused this account (403); it is out of the pool" })),
+        )
+            .into_response(),
+        Err(RefreshError::Failed(message)) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": "failed", "message": message })),
+        )
+            .into_response(),
+    }
+}
+
 pub async fn delete_account(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,

@@ -106,7 +106,10 @@ curl -N "http://127.0.0.1:8080/v1beta/models/gemini-4-neon-high:streamGenerateCo
   -d '{"contents":[{"role":"user","parts":[{"text":"hello"}]}]}'
 ```
 
-Model ids carry the thinking level (`gemini-4-neon-low|medium|high|xhigh`). **Google's terms forbid
+Model ids carry the thinking level (`gemini-4-neon-low|medium|high|xhigh`). Each account's
+per-model quota shows in the tooltip of its **1 week** cell. It is read at sign-in and at
+startup only; the account row's **Refresh quota now** button reads it again on demand (at most
+once a minute per account; never for a refused account or when the breaker has tripped). **Google's terms forbid
 using consumer accounts through third-party tools and rotating accounts, and Google suspended
 pooled accounts in waves in November 2026.** The backend matches the Antigravity app's wire
 format and protects the pool (a refused account is final, two refusals stop the whole endpoint,

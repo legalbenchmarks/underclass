@@ -27,6 +27,7 @@ fn seen() -> &'static Seen {
 
 async fn mock_hub(
     State(seen): State<Seen>,
+    axum::extract::Path(method): axum::extract::Path<String>,
     headers: http::HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
@@ -57,6 +58,16 @@ async fn mock_hub(
             .body(Body::from(text))
             .unwrap()
     };
+    if method.ends_with("fetchAvailableModels") {
+        return match token.as_str() {
+            "tok-models-403" => (http::StatusCode::FORBIDDEN, "forbidden").into_response(),
+            _ => axum::Json(serde_json::json!({"models": {
+                "gemini-4-neon-high": {"displayName": "Gemini 4 Neon", "maxTokens": 1048576, "maxOutputTokens": 262144,
+                    "quotaInfo": {"remainingFraction": 0.75, "resetTime": "2099-01-01T00:00:00Z"}}
+            }}))
+            .into_response(),
+        };
+    }
     match token.as_str() {
         "tok-ok" => sse(&[
             serde_json::json!({"response": {"candidates": [{"content": {"role": "model", "parts": [{"text": "hi"}]}}]}, "traceId": "t"}),
@@ -146,6 +157,10 @@ fn neon() -> ModelInfo {
 }
 
 async fn spawn_app(store: Arc<Store>) -> String {
+    spawn_app_with_state(store).await.0
+}
+
+async fn spawn_app_with_state(store: Arc<Store>) -> (String, Arc<AppState>) {
     let client = reqwest::Client::new();
     let tokens = Arc::new(TokenManager::new(store.clone(), client.clone()));
     let mut backends: BackendMap = std::collections::HashMap::new();
@@ -194,11 +209,11 @@ async fn spawn_app(store: Arc<Store>) -> String {
             state.clone(),
             underclass::proxy::require_proxy_key,
         ))
-        .with_state(state);
+        .with_state(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    format!("http://{addr}")
+    (format!("http://{addr}"), state)
 }
 
 async fn store_with(accounts: &[Account]) -> Arc<Store> {
@@ -457,4 +472,38 @@ async fn tool_results_reach_the_hub_in_its_shape() {
     assert_eq!(turn["role"], "model");
     assert_eq!(turn["parts"][0]["functionResponse"]["id"], "1");
     assert_eq!(turn["parts"][1]["functionResponse"]["id"], "2");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn quota_refresh_reads_once_a_minute_and_never_a_refused_account() {
+    use underclass::antigravity::{RefreshError, refresh_quota};
+    mock_upstream();
+    let mut refused = account("acct-refused", "tok-never");
+    refused.status = AccountStatus::AuthError;
+    let store = store_with(&[
+        account("acct-models", "tok-models"),
+        account("acct-models-403", "tok-models-403"),
+        refused,
+    ])
+    .await;
+    let (_, state) = spawn_app_with_state(store.clone()).await;
+
+    assert_eq!(refresh_quota(&state, "acct-models").await, Ok(1));
+    let view = state.observations.lock().unwrap().get("acct-models").cloned().unwrap();
+    assert_eq!(view["models"][0]["id"], "gemini-4-neon-high");
+    assert_eq!(view["models"][0]["remaining"], 0.75);
+    assert!(matches!(
+        refresh_quota(&state, "acct-models").await,
+        Err(RefreshError::TooSoon(_))
+    ));
+    assert_eq!(upstream_calls("tok-models"), 1, "the second click makes no call");
+
+    assert_eq!(refresh_quota(&state, "acct-refused").await, Err(RefreshError::NotEligible));
+    assert_eq!(upstream_calls("tok-never"), 0);
+
+    assert_eq!(refresh_quota(&state, "acct-models-403").await, Err(RefreshError::Refused));
+    assert_eq!(
+        store.get_account("acct-models-403").unwrap().status,
+        AccountStatus::AuthError
+    );
 }

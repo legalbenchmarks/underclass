@@ -607,6 +607,116 @@ pub fn account_project(account: &Account) -> String {
         .unwrap_or_else(|| FALLBACK_PROJECT.to_string())
 }
 
+/// How long a model an Antigravity account does not list stays cooled on it after a model-list
+/// read; a 404 renews it per request.
+pub const ABSENT_MODEL_COOLDOWN_MS: i64 = 60 * 60 * 1000;
+/// The least time between two model-list reads of one account, so a stuck refresh button or a
+/// script cannot flood Google with quota probes.
+pub const MIN_REFRESH_INTERVAL_MS: i64 = 60 * 1000;
+
+/// Why a model-list read did not happen or did not succeed.
+#[derive(Debug, PartialEq, Eq)]
+pub enum RefreshError {
+    /// The breaker has tripped: no call is made to any account.
+    Paused,
+    /// The account is refused, disabled or unknown: no call is made.
+    NotEligible,
+    /// The account was read less than `MIN_REFRESH_INTERVAL_MS` ago; retry after this many ms.
+    TooSoon(i64),
+    /// Google refused the read (403): the account is now refused.
+    Refused,
+    Failed(String),
+}
+
+fn last_refreshes() -> &'static Mutex<std::collections::HashMap<String, i64>> {
+    static LAST: OnceLock<Mutex<std::collections::HashMap<String, i64>>> = OnceLock::new();
+    LAST.get_or_init(Default::default)
+}
+
+/// @cc [owner:ghuntley,label:pool] antigravity-refresh-quota
+/// `refresh_quota` MUST read one Antigravity account's model list and quota, and only when the
+/// breaker admits requests (else `Paused`), the account, read again from the store, is healthy
+/// or cooling (else `NotEligible`), and its last read is at least `MIN_REFRESH_INTERVAL_MS` old
+/// (else `TooSoon`, without a call). On success it MUST store the view for the admin UI, add the
+/// models to the catalog and cool, on that account only, each model it has exhausted or does
+/// not list. A 403 MUST refuse the account and count toward the breaker (`Refused`); every other
+/// failure, including a `CONTROL_TIMEOUT`, MUST change nothing.
+pub async fn refresh_quota(
+    state: &crate::proxy::AppState,
+    account_id: &str,
+) -> Result<usize, RefreshError> {
+    let Some(backend) = state.backends.get(&BackendId::Antigravity).cloned() else {
+        return Err(RefreshError::NotEligible);
+    };
+    if !backend.accepts_client(&HeaderMap::new(), &Value::Null) {
+        return Err(RefreshError::Paused);
+    }
+    let Some(account) = state.store.get_account(account_id) else {
+        return Err(RefreshError::NotEligible);
+    };
+    if account.backend != BackendId::Antigravity
+        || !matches!(account.status, AccountStatus::Healthy | AccountStatus::Cooling)
+    {
+        return Err(RefreshError::NotEligible);
+    }
+    {
+        let mut last = last_refreshes().lock().unwrap();
+        let now = now_ms();
+        if let Some(previous) = last.get(account_id).copied()
+            && now.saturating_sub(previous) < MIN_REFRESH_INTERVAL_MS
+        {
+            return Err(RefreshError::TooSoon(MIN_REFRESH_INTERVAL_MS - (now - previous)));
+        }
+        last.insert(account_id.to_string(), now);
+    }
+    let token = state
+        .tokens
+        .access_token(&account)
+        .await
+        .map_err(|e| RefreshError::Failed(e.to_string()))?;
+    let client = backend.http_client(&account).unwrap_or_else(hub_control_client);
+    let fetched = tokio::time::timeout(
+        CONTROL_TIMEOUT,
+        fetch_available_models(&client, &token, &account_project(&account)),
+    )
+    .await
+    .map_err(|_| RefreshError::Failed("model list timed out".into()))?;
+    match fetched {
+        Err(AuthError::Status(403)) => {
+            if let Some(outcome) = backend.stream_failure_outcome("permission_denied", now_ms()) {
+                backend.account_refused(&account.id);
+                let mut pool = state.pool.lock().unwrap();
+                if let Some(status) = pool.report(&account.id, outcome) {
+                    let reset_at = pool.account(&account.id).map(|a| a.reset_at).unwrap_or(0);
+                    state.store.update_account_status(&account.id, status, reset_at);
+                }
+            }
+            crate::logging::log_account_state(
+                &account.id,
+                Some(&account.label),
+                "auth_error",
+                "Google refused the model list (403)",
+            );
+            Err(RefreshError::Refused)
+        }
+        Err(e) => Err(RefreshError::Failed(e.to_string())),
+        Ok(models) => {
+            state.observations.lock().unwrap().insert(
+                account.id.clone(),
+                usage_view(&models, account.plan.as_deref()),
+            );
+            let ids = merge_catalog(&state.store, &models);
+            let cooled = quota_cooldowns(&models, &ids, now_ms(), ABSENT_MODEL_COOLDOWN_MS);
+            let mut pool = state.pool.lock().unwrap();
+            pool.set_catalog(BackendId::Antigravity, ids);
+            for (model, until) in cooled {
+                pool.report_model_quota(&account.id, &model, until);
+            }
+            Ok(models.len())
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Onboarding flow
 // ---------------------------------------------------------------------------------------------

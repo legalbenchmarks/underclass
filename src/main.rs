@@ -24,9 +24,6 @@ const CLAUDE_USAGE_POLL: std::time::Duration = std::time::Duration::from_secs(12
 const CLAUDE_PLAN_POLL: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
 /// How often each OpenCode Go key's usage meters are polled.
 const OPENCODE_USAGE_POLL: std::time::Duration = std::time::Duration::from_secs(120);
-/// How long a model an Antigravity account does not list stays cooled on it after a model-list
-/// read (at startup, or on the optional periodic poll); a 404 renews it per request.
-const ABSENT_MODEL_COOLDOWN_MS: i64 = 60 * 60 * 1000;
 
 #[derive(Parser)]
 #[command(
@@ -458,6 +455,10 @@ async fn async_serve(bind_override: Option<String>) -> Result<(), Box<dyn std::e
             axum::routing::post(ui::relogin_account),
         )
         .route(
+            "/admin/api/accounts/{id}/refresh-quota",
+            axum::routing::post(ui::refresh_quota),
+        )
+        .route(
             "/admin/api/accounts/{id}/reset",
             axum::routing::post(ui::reset_account),
         )
@@ -774,19 +775,9 @@ async fn poll_opencode_usage(state: &Arc<proxy::AppState>) {
 }
 
 /// @cc [owner:ghuntley,label:pool] antigravity-quota-poll
-/// `poll_antigravity_quota` MUST, for every Antigravity account that is healthy or cooling when
-/// its turn comes (read again from the store, never a disabled or refused one), and only while
-/// the backend's breaker admits requests, read its
-/// model list and quota (a call that costs no model quota), store the view for the admin UI, add
-/// its models to the backend catalog, and cool each model the account has exhausted or does not
-/// list (`antigravity::quota_cooldowns`, against the catalog so far) on that account only, at
-/// once, so a later timeout keeps what earlier accounts reported. A 403 MUST refuse the account and
-/// count toward the breaker; every other failure (including a timeout of `CONTROL_TIMEOUT`) MUST
-/// change nothing.
+/// `poll_antigravity_quota` MUST read each Antigravity account's model list in turn through
+/// `antigravity::refresh_quota`, and MUST stop as soon as the backend's breaker has tripped.
 async fn poll_antigravity_quota(state: &Arc<proxy::AppState>) {
-    let Some(backend) = state.backends.get(&models::BackendId::Antigravity).cloned() else {
-        return;
-    };
     let ids: Vec<String> = state
         .store
         .list_accounts()
@@ -795,93 +786,15 @@ async fn poll_antigravity_quota(state: &Arc<proxy::AppState>) {
         .map(|a| a.id)
         .collect();
     for id in ids {
-        // A tripped breaker stops every further call, model-list reads included.
-        if !backend.accepts_client(&http::HeaderMap::new(), &serde_json::Value::Null) {
-            tracing::warn!("antigravity.quota_poll_stopped_by_breaker");
-            return;
-        }
-        // Read the account again before each call: another request may have refused it since.
-        let Some(account) = state.store.get_account(&id) else {
-            continue;
-        };
-        if !matches!(
-            account.status,
-            models::AccountStatus::Healthy | models::AccountStatus::Cooling
-        ) {
-            continue;
-        }
-        let token = match state.tokens.access_token(&account).await {
-            Ok(token) => token,
-            Err(e) => {
-                logging::log_account_state(
-                    &account.id,
-                    Some(&account.label),
-                    "quota_poll_failed",
-                    &e.to_string(),
-                );
-                continue;
+        match antigravity::refresh_quota(state, &id).await {
+            Err(antigravity::RefreshError::Paused) => {
+                tracing::warn!("antigravity.quota_poll_stopped_by_breaker");
+                return;
             }
-        };
-        let project = antigravity::account_project(&account);
-        let client = backend
-            .http_client(&account)
-            .unwrap_or_else(antigravity::hub_control_client);
-        let fetched = tokio::time::timeout(
-            antigravity::CONTROL_TIMEOUT,
-            antigravity::fetch_available_models(&client, &token, &project),
-        )
-        .await;
-        let Ok(fetched) = fetched else {
-            logging::log_account_state(
-                &account.id,
-                Some(&account.label),
-                "quota_poll_failed",
-                "model list timed out",
-            );
-            continue;
-        };
-        match fetched {
-            Err(antigravity::AuthError::Status(403)) => {
-                // A refusal of the model list is a refusal of the account: quarantine it and
-                // count it toward the breaker, as a refused request would.
-                let now = models::now_ms();
-                if let Some(outcome) = backend.stream_failure_outcome("permission_denied", now) {
-                    backend.account_refused(&account.id);
-                    let mut pool = state.pool.lock().unwrap();
-                    if let Some(status) = pool.report(&account.id, outcome) {
-                        let reset_at = pool.account(&account.id).map(|a| a.reset_at).unwrap_or(0);
-                        state.store.update_account_status(&account.id, status, reset_at);
-                    }
-                }
-                logging::log_account_state(
-                    &account.id,
-                    Some(&account.label),
-                    "auth_error",
-                    "Google refused the model list (403)",
-                );
+            Err(antigravity::RefreshError::Failed(message)) => {
+                tracing::debug!(account = %id, message = %message, "antigravity.quota_poll_skipped");
             }
-            Ok(models) => {
-                state.observations.lock().unwrap().insert(
-                    account.id.clone(),
-                    antigravity::usage_view(&models, account.plan.as_deref()),
-                );
-                let ids = antigravity::merge_catalog(&state.store, &models);
-                // Applied now, account by account, so a later timeout keeps what is known.
-                let now = models::now_ms();
-                let cooled =
-                    antigravity::quota_cooldowns(&models, &ids, now, ABSENT_MODEL_COOLDOWN_MS);
-                let mut pool = state.pool.lock().unwrap();
-                pool.set_catalog(models::BackendId::Antigravity, ids);
-                for (model, until) in cooled {
-                    pool.report_model_quota(&account.id, &model, until);
-                }
-            }
-            Err(e) => logging::log_account_state(
-                &account.id,
-                Some(&account.label),
-                "quota_poll_failed",
-                &e.to_string(),
-            ),
+            _ => {}
         }
     }
 }

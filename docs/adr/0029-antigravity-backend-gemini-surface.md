@@ -75,7 +75,9 @@ Pooling these accounts is the operator's decision and risk; this backend cannot 
   - Only `generateContent` and `streamGenerateContent` are served; control-plane method names on
     the route are refused before selection. Control calls run on each account's own client with a
     30-second timeout, and the startup model-list read is bounded to 90 seconds.
-  - No periodic quota probes by default (`antigravity_quota_poll_secs = 0`).
+  - No periodic quota probes by default (`antigravity_quota_poll_secs = 0`). The admin UI's
+    **Refresh quota now** button reads one account on demand, at most once a minute, and never
+    for a refused account or with the breaker tripped (`antigravity::refresh_quota`).
   - Other agents' self-introductions (`You are Claude Code…`, `You are opencode…`, Pi's) are
     removed from the system instruction (`antigravity_identity_filter`, default on). underclass
     adds no Antigravity identity prompt unless `antigravity_system_prefix` is set.
