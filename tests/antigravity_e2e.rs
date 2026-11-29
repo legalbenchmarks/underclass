@@ -361,6 +361,14 @@ async fn a_bare_429_is_returned_without_rotation() {
     for id in ["acct-429-a", "acct-429-b"] {
         assert_eq!(store.get_account(id).unwrap().status, AccountStatus::Healthy);
     }
+    let row = store
+        .usage_records(&Default::default())
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("usage row for non-2xx Gemini response");
+    assert_eq!(row.status, 429);
+    assert_eq!(row.error_code.as_deref(), Some("resource_exhausted"));
 }
 
 #[tokio::test(flavor = "multi_thread")]

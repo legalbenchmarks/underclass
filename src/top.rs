@@ -659,6 +659,9 @@ fn quota(account: &MonitorAccount, now_ms: i64) -> String {
     if account.backend == BackendId::Claude {
         return claude_quota(account);
     }
+    if account.backend == BackendId::Antigravity {
+        return antigravity_quota(account);
+    }
     if account.backend == BackendId::OpenCode {
         return window_quota(account, OPENCODE_WINDOWS);
     }
@@ -771,12 +774,68 @@ fn window_quota_color(account: &MonitorAccount, windows: [&str; 2]) -> Color {
     }
 }
 
+/// Minimum and maximum percent remaining across the models in an Antigravity observation.
+fn antigravity_remaining(account: &MonitorAccount) -> Option<(f64, f64)> {
+    let models = account
+        .observation
+        .as_ref()?
+        .get("models")?
+        .as_array()?;
+    let mut bounds: Option<(f64, f64)> = None;
+    for model in models {
+        let Some(fraction) = model
+            .get("remaining")
+            .and_then(|v| v.as_f64())
+            .filter(|f| f.is_finite())
+        else {
+            continue;
+        };
+        let pct = (fraction * 100.0).clamp(0.0, 100.0);
+        bounds = Some(match bounds {
+            Some((lo, hi)) => (lo.min(pct), hi.max(pct)),
+            None => (pct, pct),
+        });
+    }
+    bounds
+}
+
+/// @cc [owner:ghuntley,label:cli] antigravity-top-quota
+/// An Antigravity account's quota column MUST show `models <pct>%` when every observed model
+/// shares the same rounded remaining percent, `models <min>%–<max>%` when they differ,
+/// `unavailable` when an observation carries no numeric remaining fraction, and `unknown` before
+/// any observation has been recorded.
+fn antigravity_quota(account: &MonitorAccount) -> String {
+    if account.observation.is_none() {
+        return "unknown".into();
+    }
+    let Some((lo, hi)) = antigravity_remaining(account) else {
+        return "unavailable".into();
+    };
+    if lo.round() == hi.round() {
+        format!("models {lo:.0}%")
+    } else {
+        format!("models {lo:.0}%–{hi:.0}%")
+    }
+}
+
+fn antigravity_quota_color(account: &MonitorAccount) -> Color {
+    match antigravity_remaining(account) {
+        Some((lo, _)) if lo <= 10.0 => RED,
+        Some((lo, _)) if lo <= 30.0 => YELLOW,
+        Some(_) => GREEN,
+        None => MUTED,
+    }
+}
+
 /// @cc [owner:ghuntley,label:cli] quota-color-severity
 /// Fresh Codex quota MUST use the least remaining window: green above 30%, amber above 10% through
 /// 30%, red at 10% or less or when exhausted. Missing or stale quota MUST use a muted color.
 fn quota_color(account: &MonitorAccount, now_ms: i64) -> Color {
     if account.backend == BackendId::Claude {
         return claude_quota_color(account);
+    }
+    if account.backend == BackendId::Antigravity {
+        return antigravity_quota_color(account);
     }
     if account.backend == BackendId::OpenCode {
         return window_quota_color(account, OPENCODE_WINDOWS);
@@ -899,6 +958,53 @@ mod tests {
         };
         assert_eq!(quota(&opencode, 1_000), "5h 90% · 7d 25%");
         assert_eq!(quota_color(&opencode, 1_000), YELLOW);
+
+        let antigravity_none = MonitorAccount {
+            backend: BackendId::Antigravity,
+            observation: None,
+            ..exhausted.clone()
+        };
+        assert_eq!(quota(&antigravity_none, 1_000), "unknown");
+        assert_eq!(quota_color(&antigravity_none, 1_000), MUTED);
+
+        let antigravity_shared = MonitorAccount {
+            backend: BackendId::Antigravity,
+            observation: Some(serde_json::json!({
+                "kind": "antigravity",
+                "models": [
+                    {"id": "gemini-4-neon-high", "remaining": 0.99},
+                    {"id": "gemini-4-neon-low", "remaining": 0.99},
+                ],
+            })),
+            ..exhausted.clone()
+        };
+        assert_eq!(quota(&antigravity_shared, 1_000), "models 99%");
+        assert_eq!(quota_color(&antigravity_shared, 1_000), GREEN);
+
+        let antigravity_split = MonitorAccount {
+            backend: BackendId::Antigravity,
+            observation: Some(serde_json::json!({
+                "kind": "antigravity",
+                "models": [
+                    {"id": "gemini-4-neon-high", "remaining": 0.2},
+                    {"id": "gemini-3-flash", "remaining": 0.8},
+                ],
+            })),
+            ..exhausted.clone()
+        };
+        assert_eq!(quota(&antigravity_split, 1_000), "models 20%–80%");
+        assert_eq!(quota_color(&antigravity_split, 1_000), YELLOW);
+
+        let antigravity_empty = MonitorAccount {
+            backend: BackendId::Antigravity,
+            observation: Some(serde_json::json!({
+                "kind": "antigravity",
+                "models": [{"id": "gemini-4-neon-high", "remaining": null}],
+            })),
+            ..exhausted
+        };
+        assert_eq!(quota(&antigravity_empty, 1_000), "unavailable");
+        assert_eq!(quota_color(&antigravity_empty, 1_000), MUTED);
     }
 
     #[test]

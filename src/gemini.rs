@@ -1,4 +1,4 @@
-//! The Gemini API surface: `/v1beta/models/{model}:{action}` (ADR 0030).
+//! The Gemini API surface: `/v1beta/models/{model}:{action}` (ADR 0029).
 //!
 //! These helpers belong to the surface, not to a backend: they read what a Gemini-shaped client
 //! sends (the model in the URL, no prompt cache key in the body) so the pool can route it.
