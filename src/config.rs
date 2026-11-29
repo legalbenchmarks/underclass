@@ -19,6 +19,7 @@ pub struct FileConfig {
     pub antigravity_client_secret: Option<String>,
     pub antigravity_hub_version: Option<String>,
     pub antigravity_system_prefix: Option<String>,
+    pub antigravity_identity_filter: Option<bool>,
     pub antigravity_max_inflight: Option<u32>,
     pub antigravity_min_interval_ms: Option<i64>,
     pub antigravity_max_wait_secs: Option<i64>,
@@ -131,6 +132,7 @@ impl Config {
             hub_version: env("UNDERCLASS_ANTIGRAVITY_HUB_VERSION")
                 .or(file_cfg.antigravity_hub_version.clone()),
             system_prefix: file_cfg.antigravity_system_prefix.clone(),
+            identity_filter: file_cfg.antigravity_identity_filter,
         };
 
         let antigravity_admission = crate::provider::Admission {

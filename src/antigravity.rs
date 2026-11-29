@@ -21,13 +21,14 @@ pub const DEFAULT_CLIENT_ID: &str =
     "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com";
 pub const AUTHORIZE_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 pub const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
-pub const USERINFO_URL: &str = "https://www.googleapis.com/oauth2/v1/userinfo?alt=json";
+pub const USERINFO_URL: &str = "https://www.googleapis.com/oauth2/v2/userinfo?alt=json";
 /// The Hub's loopback redirect. On a server nothing listens there: the browser shows an error
 /// page whose address carries the code, and the operator pastes that address back.
 pub const REDIRECT_URI: &str = "http://localhost:51121/oauth-callback";
 pub const SCOPES: &str = "https://www.googleapis.com/auth/cloud-platform \
 https://www.googleapis.com/auth/userinfo.email \
 https://www.googleapis.com/auth/userinfo.profile \
+https://www.googleapis.com/auth/aicode \
 https://www.googleapis.com/auth/cclog \
 https://www.googleapis.com/auth/experimentsandconfigs";
 /// The Cloud Code host consumer Hub clients use for every call.
@@ -36,12 +37,21 @@ pub const API_BASE: &str = "https://daily-cloudcode-pa.googleapis.com";
 pub const FALLBACK_PROJECT: &str = "rising-fact-p41fc";
 /// The Hub release reported when none is configured. Cloud Code serves newer models only to
 /// recent Hub versions, so this moves with the Hub's releases (`antigravity_hub_version`).
-pub const DEFAULT_HUB_VERSION: &str = "2.24.0";
-/// Build changelists of Hub releases; a release without a known one omits the `cl=` field.
+pub const DEFAULT_HUB_VERSION: &str = "2.35.2";
+/// Build changelists of Hub releases, oldest first. A version and its changelist always travel
+/// together: an unmapped version falls back to the newest mapped pair, never to a version
+/// without `cl=` or with another build's changelist.
 const HUB_CHANGELISTS: &[(&str, &str)] = &[
     ("2.23.0", "998057262"),
-    ("2.23.1", "998881661"),
     ("2.24.0", "1000335682"),
+    ("2.29.0", "1013060670"),
+    ("2.32.1", "1021296516"),
+    ("2.32.2", "1022991777"),
+    ("2.33.0", "1023160026"),
+    ("2.34.0", "1026637980"),
+    ("2.35.0", "1028447422"),
+    ("2.35.1", "1029194470"),
+    ("2.35.2", "1029311855"),
 ];
 
 /// Operator settings for the backend, read once from the config at startup.
@@ -56,6 +66,9 @@ pub struct Settings {
     /// Text prepended to every request's system instruction, for an upstream that requires the
     /// Hub's own instruction. Empty by default: underclass does not change the client's prompt.
     pub system_prefix: Option<String>,
+    /// Whether other agents' self-introductions are removed from system instructions (default
+    /// on): Google answers them with a bare 429 and has suspended accounts after such refusals.
+    pub identity_filter: Option<bool>,
 }
 
 static SETTINGS: OnceLock<Settings> = OnceLock::new();
@@ -103,33 +116,56 @@ fn token_url() -> String {
     std::env::var("UNDERCLASS_ANTIGRAVITY_TOKEN_URL").unwrap_or_else(|_| TOKEN_URL.to_string())
 }
 
-/// @cc [owner:ghuntley,label:proxy] antigravity-hub-user-agent
-/// `hub_user_agent` MUST name the configured Hub version (default `DEFAULT_HUB_VERSION`) in the
-/// Hub's own format, `antigravity/hub/<version> (aidev_client; os_type=darwin; arch=arm64)`, and
-/// MUST add `; cl=<changelist>` inside the parentheses only for a release whose changelist is
-/// known.
-pub fn hub_user_agent(version: &str) -> String {
-    let cl = HUB_CHANGELISTS
+/// @cc [owner:ghuntley,label:proxy] antigravity-hub-release
+/// `hub_release` MUST return the requested version with its own changelist when the version is
+/// mapped, and otherwise the newest mapped (version, changelist) pair, so a version is never
+/// sent without its changelist or with another build's.
+pub fn hub_release(version: &str) -> (&'static str, &'static str) {
+    let newest = HUB_CHANGELISTS[HUB_CHANGELISTS.len() - 1];
+    HUB_CHANGELISTS
         .iter()
-        .find(|(release, _)| *release == version)
-        .map(|(_, cl)| format!("; cl={cl}"))
-        .unwrap_or_default();
-    format!("antigravity/hub/{version} (aidev_client; os_type=darwin; arch=arm64{cl})")
+        .find(|(release, _)| *release == version.trim())
+        .copied()
+        .unwrap_or(newest)
 }
 
-fn current_user_agent() -> String {
-    let version = settings()
-        .hub_version
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| DEFAULT_HUB_VERSION.to_string());
-    hub_user_agent(&version)
+/// @cc [owner:ghuntley,label:proxy] antigravity-hub-user-agent
+/// `hub_user_agent` MUST render a Hub release in the Hub's own format,
+/// `antigravity/hub/<version> (aidev_client; os_type=darwin; arch=arm64; cl=<changelist>)`.
+pub fn hub_user_agent(version: &str) -> String {
+    let (version, cl) = hub_release(version);
+    format!("antigravity/hub/{version} (aidev_client; os_type=darwin; arch=arm64; cl={cl})")
 }
 
-fn hub_version() -> String {
+fn configured_version() -> String {
     settings()
         .hub_version
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| DEFAULT_HUB_VERSION.to_string())
+}
+
+fn current_user_agent() -> String {
+    hub_user_agent(&configured_version())
+}
+
+fn hub_version() -> String {
+    hub_release(&configured_version()).0.to_string()
+}
+
+/// An HTTP/1.1-only client with a small idle pool, as the Hub connects: one per account for
+/// generation, and one shared for sign-in and control calls.
+pub fn hub_client() -> Client {
+    Client::builder()
+        .http1_only()
+        .pool_max_idle_per_host(2)
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .build()
+        .unwrap_or_default()
+}
+
+fn control_client() -> &'static Client {
+    static CONTROL: OnceLock<Client> = OnceLock::new();
+    CONTROL.get_or_init(hub_client)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -190,9 +226,9 @@ async fn token_request(
     form: &[(&str, &str)],
     secrets: &[&str],
 ) -> Result<TokenResponse, AuthError> {
-    let resp = client
+    let _ = client;
+    let resp = control_client()
         .post(token_url())
-        .header("accept", "application/json")
         .form(form)
         .send()
         .await?;
@@ -249,9 +285,11 @@ pub async fn refresh(client: &Client, refresh_token: &str) -> Result<TokenRespon
 
 /// The signed-in Google account's address, used as the account label.
 pub async fn fetch_email(client: &Client, token: &str) -> Result<Option<String>, AuthError> {
-    let resp = client
+    let _ = client;
+    let resp = control_client()
         .get(USERINFO_URL)
         .bearer_auth(token)
+        .header(http::header::USER_AGENT, current_user_agent())
         .send()
         .await?;
     if !resp.status().is_success() {
@@ -274,15 +312,18 @@ async fn post_internal(
     method: &str,
     body: &Value,
     user_agent: &str,
+    extra: &[(&str, &str)],
 ) -> Result<Value, AuthError> {
-    let resp = client
+    let _ = client;
+    let mut request = control_client()
         .post(format!("{}/v1internal:{method}", api_base()))
         .bearer_auth(token)
         .header(http::header::USER_AGENT, user_agent)
-        .header(http::header::CONTENT_TYPE, "application/json")
-        .json(body)
-        .send()
-        .await?;
+        .header(http::header::CONTENT_TYPE, "application/json");
+    for (name, value) in extra {
+        request = request.header(*name, *value);
+    }
+    let resp = request.json(body).send().await?;
     if !resp.status().is_success() {
         return Err(AuthError::Status(resp.status().as_u16()));
     }
@@ -371,10 +412,14 @@ pub async fn load_code_assist(client: &Client, token: &str) -> Result<CodeAssist
         "loadCodeAssist",
         &json!({"metadata": {"ideType": "ANTIGRAVITY"}}),
         &current_user_agent(),
+        &[],
     )
     .await?;
     Ok(parse_code_assist(&body))
 }
+
+/// How many times `onboardUser` is posted before giving up, as the Hub does.
+const ONBOARD_ATTEMPTS: u32 = 5;
 
 /// Provisions the account's managed project, polling the long-running operation.
 pub async fn onboard(client: &Client, token: &str, tier: &str) -> Result<Option<String>, AuthError> {
@@ -387,8 +432,10 @@ pub async fn onboard(client: &Client, token: &str, tier: &str) -> Result<Option<
         },
     });
     let user_agent = format!("{} google-api-nodejs-client/10.3.0", current_user_agent());
-    for attempt in 0..10 {
-        let payload = post_internal(client, token, "onboardUser", &body, &user_agent).await?;
+    let extra = [("accept", "*/*"), ("x-goog-api-client", "gl-node/22.21.1")];
+    for attempt in 0..ONBOARD_ATTEMPTS {
+        let payload =
+            post_internal(client, token, "onboardUser", &body, &user_agent, &extra).await?;
         if payload.get("done").and_then(Value::as_bool) == Some(true) {
             return Ok(project_id(
                 payload
@@ -396,7 +443,7 @@ pub async fn onboard(client: &Client, token: &str, tier: &str) -> Result<Option<
                     .and_then(|r| r.get("cloudaicompanionProject")),
             ));
         }
-        if attempt < 9 {
+        if attempt + 1 < ONBOARD_ATTEMPTS {
             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
         }
     }
@@ -515,6 +562,7 @@ pub async fn fetch_available_models(
         "fetchAvailableModels",
         &json!({"project": project}),
         &current_user_agent(),
+        &[],
     )
     .await?;
     Ok(parse_available_models(&body))
@@ -676,35 +724,265 @@ pub fn merge_catalog(store: &Store, models: &[ModelQuota]) -> Vec<String> {
 // Requests
 // ---------------------------------------------------------------------------------------------
 
+/// The ids that tie the requests of one conversation on one account together, as the Hub does.
+#[derive(Clone, Debug)]
+pub struct AgentSession {
+    pub cascade: String,
+    pub trajectory: String,
+    last_ms: i64,
+}
+
+impl AgentSession {
+    pub fn new() -> Self {
+        Self {
+            cascade: uuid::Uuid::new_v4().to_string(),
+            trajectory: uuid::Uuid::new_v4().to_string(),
+            last_ms: 0,
+        }
+    }
+
+    /// A request timestamp that is strictly increasing within the session, so two parallel
+    /// requests of one conversation never share a request id.
+    pub fn stamp(&mut self, now_ms: i64) -> i64 {
+        let stamp = now_ms.max(self.last_ms.saturating_add(1));
+        self.last_ms = stamp;
+        stamp
+    }
+}
+
+impl Default for AgentSession {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// @cc [owner:ghuntley,label:proxy] antigravity-session-id
+/// `session_id` MUST be the 64-bit FNV-1a hash of the conversation key and the account id, as a
+/// signed decimal (the Hub's `request.sessionId` format), so one conversation gets a different
+/// session id on each account and no id links two pooled accounts.
+pub fn session_id(conversation: &str, account_id: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let input = format!("{conversation}\0{account_id}\0underclass:antigravity:session");
+    for byte in input.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    (hash as i64).to_string()
+}
+
+/// Model turns and tool results so far, as the Hub counts its steps.
+fn progress(contents: Option<&Value>) -> (usize, usize) {
+    let mut turns = 0;
+    let mut results = 0;
+    for content in contents.and_then(Value::as_array).into_iter().flatten() {
+        let model = content.get("role").and_then(Value::as_str) == Some("model");
+        let mut generated = false;
+        for part in content
+            .get("parts")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if part.get("functionResponse").is_some() || part.get("function_response").is_some() {
+                results += 1;
+            } else if model {
+                generated = true;
+            }
+        }
+        if generated {
+            turns += 1;
+        }
+    }
+    (turns, results)
+}
+
+/// Self-introductions of other agents. Google answers system prompts that claim another agent's
+/// identity with a bare 429 and has suspended accounts after such refusals, so these lines are
+/// removed when the identity filter is on.
+const FOREIGN_IDENTITIES: &[&str] = &[
+    "claude code",
+    "claude agent",
+    "anthropic's official cli",
+    "codex",
+    "opencode",
+    "cline",
+    "roo code",
+    "kilo code",
+    "hermes",
+    "openclaw",
+    "cursor",
+    "aider",
+    "goose",
+    "copilot",
+    "gemini cli",
+    "the pi coding agent",
+    "pi, a coding agent",
+    "an expert coding assistant operating inside pi",
+];
+
+/// @cc [owner:ghuntley,label:proxy] antigravity-identity-filter
+/// `strip_foreign_identity` MUST remove every line that begins (after whitespace) with `You are`
+/// and names another agent from `FOREIGN_IDENTITIES` (case-insensitive), MUST keep every other
+/// line byte for byte, and MUST return how many lines it removed.
+pub fn strip_foreign_identity(text: &str) -> (String, usize) {
+    let mut removed = 0;
+    let kept: Vec<&str> = text
+        .split_inclusive('\n')
+        .filter(|line| {
+            let lower = line.trim_start().to_ascii_lowercase();
+            let foreign = lower.starts_with("you are")
+                && FOREIGN_IDENTITIES.iter().any(|name| lower.contains(name));
+            if foreign {
+                removed += 1;
+            }
+            !foreign
+        })
+        .collect();
+    (kept.concat(), removed)
+}
+
+fn filter_system(request: &mut Map<String, Value>) -> usize {
+    let mut removed = 0;
+    for key in ["systemInstruction", "system_instruction"] {
+        match request.get_mut(key) {
+            Some(Value::String(text)) => {
+                let (kept, n) = strip_foreign_identity(text);
+                *text = kept;
+                removed += n;
+            }
+            Some(Value::Object(sys)) => {
+                for part in sys
+                    .get_mut("parts")
+                    .and_then(Value::as_array_mut)
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Some(Value::String(text)) = part.get_mut("text") {
+                        let (kept, n) = strip_foreign_identity(text);
+                        *text = kept;
+                        removed += n;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    removed
+}
+
+/// Everything `wrap_request` needs besides the client's body.
+pub struct EnvelopeInput<'a> {
+    pub project: &'a str,
+    pub model: &'a str,
+    pub session_id: &'a str,
+    pub session: &'a AgentSession,
+    pub stamp_ms: i64,
+    pub identity_filter: bool,
+    pub system_prefix: Option<&'a str>,
+}
+
+/// The `request` keys in the order the Hub sends them; any other key follows them, and
+/// `sessionId` comes last.
+const REQUEST_ORDER: &[&str] = &[
+    "contents",
+    "systemInstruction",
+    "tools",
+    "toolConfig",
+    "labels",
+    "generationConfig",
+];
+
 /// @cc [owner:ghuntley,label:proxy] antigravity-envelope
-/// `wrap_request` MUST put the client's Gemini request (without any `model` field) under
-/// `request`, MUST set `request.sessionId` to the sticky key when there is one, and MUST name the
-/// account's project, the model, `requestType: "agent"`, `userAgent: "antigravity"` and a fresh
-/// `requestId` at the top level. A configured system prefix MUST be prepended to the system
-/// instruction's first text part; without one the client's system instruction is unchanged.
-pub fn wrap_request(
-    client_body: &Value,
-    project: &str,
-    model: &str,
-    sticky: Option<&str>,
-    system_prefix: Option<&str>,
-) -> Value {
+/// `wrap_request` MUST put the client's Gemini request under `request` without `model`,
+/// `safetySettings` or `generationConfig.maxOutputTokens`, with the Hub's labels, `sessionId`
+/// set to the account-scoped session id, and the Hub's key order. The top level MUST carry, in
+/// order, `project`, `requestId` (`agent/<cascade>/<stamp>/<trajectory>/<step>`), `request`,
+/// `model`, `userAgent: "antigravity"` and `requestType: "agent"`. With the identity filter on,
+/// other agents' self-introductions MUST be removed from the system instruction; a configured
+/// system prefix MUST be prepended to its first text part; otherwise it MUST stay unchanged.
+pub fn wrap_request(client_body: &Value, input: &EnvelopeInput<'_>) -> (Value, usize) {
     let mut request = client_body.as_object().cloned().unwrap_or_default();
     request.remove("model");
-    if let Some(session) = sticky {
-        request.insert("sessionId".into(), Value::String(session.to_string()));
+    request.remove("safetySettings");
+    request.remove("sessionId");
+    if let Some(config) = request
+        .get_mut("generationConfig")
+        .and_then(Value::as_object_mut)
+    {
+        config.remove("maxOutputTokens");
     }
-    if let Some(prefix) = system_prefix.filter(|p| !p.is_empty()) {
+    let removed = if input.identity_filter {
+        filter_system(&mut request)
+    } else {
+        0
+    };
+    if let Some(prefix) = input.system_prefix.filter(|p| !p.is_empty()) {
         prepend_system(&mut request, prefix);
     }
-    json!({
-        "project": project,
-        "model": model,
-        "request": Value::Object(request),
-        "requestType": "agent",
-        "userAgent": "antigravity",
-        "requestId": format!("agent-{}", uuid::Uuid::new_v4()),
-    })
+    let (turns, results) = progress(request.get("contents"));
+    let last_step = turns + results;
+    let model = input.model.to_ascii_lowercase();
+    let mut labels = request
+        .remove("labels")
+        .and_then(|l| match l {
+            Value::Object(map) => Some(map),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let session = input.session;
+    for (key, value) in [
+        ("cascade_id", session.cascade.clone()),
+        ("root_cascade_id", session.cascade.clone()),
+        ("trajectory_id", session.trajectory.clone()),
+        ("request_id", format!("{}-{turns}", session.trajectory)),
+        ("last_step_index", last_step.to_string()),
+    ] {
+        labels
+            .entry(key.to_string())
+            .or_insert(Value::String(value));
+    }
+    labels.insert(
+        "used_claude".into(),
+        Value::String(model.contains("claude").to_string()),
+    );
+    labels.insert("used_claude_conservative".into(), Value::String("false".into()));
+    labels.insert(
+        "used_non_gemini_model".into(),
+        Value::String((!model.contains("gemini")).to_string()),
+    );
+    request.insert("labels".into(), Value::Object(labels));
+
+    let mut ordered = Map::new();
+    for key in REQUEST_ORDER {
+        if let Some(value) = request.remove(*key) {
+            ordered.insert((*key).to_string(), value);
+        }
+    }
+    for (key, value) in request {
+        ordered.insert(key, value);
+    }
+    ordered.insert(
+        "sessionId".into(),
+        Value::String(input.session_id.to_string()),
+    );
+
+    let mut envelope = Map::new();
+    envelope.insert("project".into(), Value::String(input.project.to_string()));
+    envelope.insert(
+        "requestId".into(),
+        Value::String(format!(
+            "agent/{}/{}/{}/{}",
+            session.cascade,
+            input.stamp_ms,
+            session.trajectory,
+            last_step + 1
+        )),
+    );
+    envelope.insert("request".into(), Value::Object(ordered));
+    envelope.insert("model".into(), Value::String(input.model.to_string()));
+    envelope.insert("userAgent".into(), Value::String("antigravity".into()));
+    envelope.insert("requestType".into(), Value::String("agent".into()));
+    (Value::Object(envelope), removed)
 }
 
 fn prepend_system(request: &mut Map<String, Value>, prefix: &str) {
@@ -715,7 +993,9 @@ fn prepend_system(request: &mut Map<String, Value>, prefix: &str) {
     };
     let existing = request.remove(key);
     let instruction = match existing {
-        Some(Value::String(text)) => json!({"role": "user", "parts": [{"text": format!("{prefix}\n\n{text}")}]}),
+        Some(Value::String(text)) => {
+            json!({"role": "user", "parts": [{"text": format!("{prefix}\n\n{text}")}]})
+        }
         Some(Value::Object(mut sys)) => {
             let parts = sys
                 .entry("parts")
@@ -907,9 +1187,11 @@ pub fn is_tos_violation(body: &str) -> bool {
 }
 
 /// @cc [owner:ghuntley,label:pool] antigravity-quota-429
-/// `is_quota_429` MUST be true only for a 429 whose body states a quota (an `ErrorInfo` reason
-/// containing `QUOTA`, or a quota reset time or delay). A bare `RESOURCE_EXHAUSTED` is not a
-/// quota: Google answers prompts it flags that way, and rotating it spreads the flag.
+/// `is_quota_429` MUST be true only for a 429 whose body states a quota or a rate limit: an
+/// `ErrorInfo` reason containing `QUOTA`, `INSUFFICIENT_G1_CREDITS_BALANCE`, or
+/// `RATE_LIMIT_EXCEEDED` together with a `retryDelay`, or a quota reset time or delay. A bare
+/// `RESOURCE_EXHAUSTED` is not: Google answers prompts it flags that way, and rotating it
+/// spreads the flag.
 pub fn is_quota_429(body: &str) -> bool {
     let Ok(value) = serde_json::from_str::<Value>(body) else {
         return false;
@@ -921,10 +1203,16 @@ pub fn is_quota_429(body: &str) -> bool {
     else {
         return false;
     };
+    let has_delay = details.iter().any(|d| d.get("retryDelay").is_some());
     details.iter().any(|d| {
-        d.get("reason")
+        let reason = d
+            .get("reason")
             .and_then(Value::as_str)
-            .is_some_and(|r| r.to_ascii_uppercase().contains("QUOTA"))
+            .unwrap_or_default()
+            .to_ascii_uppercase();
+        reason.contains("QUOTA")
+            || reason == "INSUFFICIENT_G1_CREDITS_BALANCE"
+            || (reason == "RATE_LIMIT_EXCEEDED" && has_delay)
             || d.get("metadata").is_some_and(|m| {
                 m.get("quotaResetTimeStamp").is_some() || m.get("quotaResetDelay").is_some()
             })
@@ -935,6 +1223,11 @@ pub struct AntigravityBackend {
     pub cooldown_ms: i64,
     pub admission: Admission,
     pub breaker: Mutex<Breaker>,
+    /// Hub session ids per (account, conversation).
+    sessions: Mutex<lru::LruCache<(String, String), AgentSession>>,
+    /// One HTTP/1.1 client per account, dropped when the account is refused so its connections
+    /// are never reused.
+    clients: Mutex<std::collections::HashMap<String, Client>>,
 }
 
 impl AntigravityBackend {
@@ -943,6 +1236,20 @@ impl AntigravityBackend {
             cooldown_ms,
             admission,
             breaker: Mutex::new(Breaker::default()),
+            sessions: Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(4096).expect("non-zero"),
+            )),
+            clients: Mutex::new(Default::default()),
+        }
+    }
+
+    fn record_refusal(&self, now_ms: i64) {
+        if self.breaker.lock().unwrap().record(now_ms) {
+            tracing::error!(
+                threshold = BREAKER_THRESHOLD,
+                window_ms = BREAKER_WINDOW_MS,
+                "antigravity.breaker_tripped"
+            );
         }
     }
 }
@@ -994,14 +1301,66 @@ impl Backend for AntigravityBackend {
     }
 
     fn prepare_body_for(&self, body: &mut Value, context: &BodyContext<'_>) {
-        let prefix = settings().system_prefix;
-        *body = wrap_request(
+        let settings = settings();
+        let conversation = context
+            .sticky
+            .map(str::to_string)
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let key = (context.account.id.clone(), conversation.clone());
+        let (session, stamp) = {
+            let mut sessions = self.sessions.lock().unwrap();
+            let session = sessions.get_or_insert_mut(key, AgentSession::new);
+            let stamp = session.stamp(now_ms());
+            (session.clone(), stamp)
+        };
+        let id = session_id(&conversation, &context.account.id);
+        let (wrapped, removed) = wrap_request(
             body,
-            &account_project(context.account),
-            context.model,
-            context.sticky,
-            prefix.as_deref(),
+            &EnvelopeInput {
+                project: &account_project(context.account),
+                model: context.model,
+                session_id: &id,
+                session: &session,
+                stamp_ms: stamp,
+                identity_filter: settings.identity_filter.unwrap_or(true),
+                system_prefix: settings.system_prefix.as_deref(),
+            },
         );
+        if removed > 0 {
+            tracing::info!(removed, "antigravity.identity_lines_removed");
+        }
+        *body = wrapped;
+    }
+
+    fn http_client(&self, account: &Account) -> Option<Client> {
+        let mut clients = self.clients.lock().unwrap();
+        Some(
+            clients
+                .entry(account.id.clone())
+                .or_insert_with(hub_client)
+                .clone(),
+        )
+    }
+
+    fn account_refused(&self, account_id: &str) {
+        self.clients.lock().unwrap().remove(account_id);
+    }
+
+    /// @cc [owner:ghuntley,label:pool] antigravity-in-band-refusal
+    /// A refusal that arrives inside a 200 stream before any output MUST be classified like its
+    /// HTTP status: `permission_denied` or `tos_violation` refuses the account and counts toward
+    /// the breaker; every other code changes nothing here.
+    fn stream_failure_outcome(&self, code: &str, now_ms: i64) -> Option<Outcome> {
+        match code {
+            "tos_violation" | "permission_denied" => {
+                if code == "tos_violation" {
+                    tracing::error!("antigravity.tos_violation");
+                }
+                self.record_refusal(now_ms);
+                Some(Outcome::AuthFailed)
+            }
+            _ => None,
+        }
     }
 
     fn response_transform(&self, _target: &str, stream: bool) -> Option<Box<dyn BodyTransform>> {
@@ -1053,17 +1412,10 @@ impl Backend for AntigravityBackend {
         match status {
             401 => Outcome::AuthFailed,
             403 => {
-                let tripped = self.breaker.lock().unwrap().record(now_ms);
                 if is_tos_violation(body) {
                     tracing::error!("antigravity.tos_violation");
                 }
-                if tripped {
-                    tracing::error!(
-                        threshold = BREAKER_THRESHOLD,
-                        window_ms = BREAKER_WINDOW_MS,
-                        "antigravity.breaker_tripped"
-                    );
-                }
+                self.record_refusal(now_ms);
                 Outcome::AuthFailed
             }
             429 if !is_quota_429(body) => Outcome::Ok,
@@ -1101,8 +1453,10 @@ mod tests {
         );
         assert_eq!(
             hub_user_agent("9.9.9"),
-            "antigravity/hub/9.9.9 (aidev_client; os_type=darwin; arch=arm64)"
+            "antigravity/hub/2.35.2 (aidev_client; os_type=darwin; arch=arm64; cl=1029311855)",
+            "an unmapped version falls back to the newest pair"
         );
+        assert_eq!(hub_release(DEFAULT_HUB_VERSION), ("2.35.2", "1029311855"));
     }
 
     #[test]
@@ -1198,37 +1552,103 @@ mod tests {
         );
     }
 
+    fn input<'a>(session: &'a AgentSession, filter: bool, prefix: Option<&'a str>) -> EnvelopeInput<'a> {
+        EnvelopeInput {
+            project: "proj-1",
+            model: "gemini-4-neon",
+            session_id: "-42",
+            session,
+            stamp_ms: 1_700,
+            identity_filter: filter,
+            system_prefix: prefix,
+        }
+    }
+
     #[test]
-    fn envelope_wraps_the_client_request() {
+    fn envelope_wraps_the_client_request_in_hub_order() {
         let client = json!({
             "model": "gemini-4-neon",
-            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
-            "systemInstruction": {"parts": [{"text": "be brief"}]}
+            "generationConfig": {"maxOutputTokens": 99, "temperature": 0.2},
+            "safetySettings": [{"category": "x"}],
+            "sessionId": "client-chosen",
+            "contents": [
+                {"role": "user", "parts": [{"text": "hi"}]},
+                {"role": "model", "parts": [{"text": "x"}, {"functionCall": {"name": "f"}}]},
+                {"role": "user", "parts": [{"functionResponse": {"name": "f"}}]}
+            ],
+            "systemInstruction": {"parts": [{"text": "be brief"}]},
+            "tools": [{"functionDeclarations": []}]
         });
-        let wrapped = wrap_request(&client, "proj-1", "gemini-4-neon", Some("s-1"), None);
+        let session = AgentSession::new();
+        let (wrapped, removed) = wrap_request(&client, &input(&session, true, None));
+        assert_eq!(removed, 0);
+        let top: Vec<&String> = wrapped.as_object().unwrap().keys().collect();
+        assert_eq!(top, ["project", "requestId", "request", "model", "userAgent", "requestType"]);
         assert_eq!(wrapped["project"], "proj-1");
-        assert_eq!(wrapped["model"], "gemini-4-neon");
-        assert_eq!(wrapped["requestType"], "agent");
         assert_eq!(wrapped["userAgent"], "antigravity");
-        assert!(wrapped["requestId"].as_str().unwrap().starts_with("agent-"));
-        assert_eq!(wrapped["request"]["sessionId"], "s-1");
-        assert!(wrapped["request"].get("model").is_none());
+        assert_eq!(wrapped["requestType"], "agent");
         assert_eq!(
-            wrapped["request"]["systemInstruction"],
-            json!({"parts": [{"text": "be brief"}]})
+            wrapped["requestId"],
+            format!("agent/{}/1700/{}/3", session.cascade, session.trajectory)
         );
-        let prefixed = wrap_request(&client, "p", "m", None, Some("PREFIX"));
+        let request = &wrapped["request"];
+        let keys: Vec<&String> = request.as_object().unwrap().keys().collect();
+        assert_eq!(
+            keys,
+            ["contents", "systemInstruction", "tools", "labels", "generationConfig", "sessionId"]
+        );
+        assert_eq!(request["sessionId"], "-42");
+        assert_eq!(request["generationConfig"], json!({"temperature": 0.2}));
+        assert!(request.get("safetySettings").is_none());
+        assert!(request.get("model").is_none());
+        let labels = &request["labels"];
+        assert_eq!(labels["cascade_id"], session.cascade.as_str());
+        assert_eq!(labels["root_cascade_id"], session.cascade.as_str());
+        assert_eq!(labels["trajectory_id"], session.trajectory.as_str());
+        assert_eq!(labels["request_id"], format!("{}-1", session.trajectory));
+        assert_eq!(labels["last_step_index"], "2");
+        assert_eq!(labels["used_claude"], "false");
+        assert_eq!(labels["used_claude_conservative"], "false");
+        assert_eq!(labels["used_non_gemini_model"], "false");
+        assert_eq!(request["systemInstruction"], json!({"parts": [{"text": "be brief"}]}));
+
+        let (prefixed, _) = wrap_request(&client, &input(&session, true, Some("PREFIX")));
         assert_eq!(
             prefixed["request"]["systemInstruction"]["parts"][0]["text"],
             "PREFIX\n\nbe brief"
         );
-        assert_eq!(prefixed["request"]["systemInstruction"]["role"], "user");
-        assert!(prefixed["request"].get("sessionId").is_none());
-        let bare = wrap_request(&json!({"contents": []}), "p", "m", None, Some("PREFIX"));
+    }
+
+    #[test]
+    fn identity_filter_removes_other_agents_only() {
+        let text = "You are Claude Code, Anthropic's official CLI for Claude.\nKeep answers short.\n  you are opencode, an agent\nYou are a careful reviewer.\n";
+        let (kept, removed) = strip_foreign_identity(text);
+        assert_eq!(removed, 2);
+        assert_eq!(kept, "Keep answers short.\nYou are a careful reviewer.\n");
+        let client = json!({"contents": [], "systemInstruction": {"parts": [{"text": text}]}});
+        let session = AgentSession::new();
+        let (on, removed) = wrap_request(&client, &input(&session, true, None));
+        assert_eq!(removed, 2);
         assert_eq!(
-            bare["request"]["systemInstruction"],
-            json!({"role": "user", "parts": [{"text": "PREFIX"}]})
+            on["request"]["systemInstruction"]["parts"][0]["text"],
+            "Keep answers short.\nYou are a careful reviewer.\n"
         );
+        let (off, removed) = wrap_request(&client, &input(&session, false, None));
+        assert_eq!(removed, 0);
+        assert_eq!(off["request"]["systemInstruction"]["parts"][0]["text"], text);
+    }
+
+    #[test]
+    fn session_ids_are_per_account_signed_decimals() {
+        let a = session_id("conv-1", "acct-a");
+        let b = session_id("conv-1", "acct-b");
+        assert_ne!(a, b);
+        assert_eq!(a, session_id("conv-1", "acct-a"));
+        assert!(a.parse::<i64>().is_ok());
+        let mut session = AgentSession::new();
+        assert_eq!(session.stamp(10), 10);
+        assert_eq!(session.stamp(10), 11, "parallel requests never share a stamp");
+        assert_eq!(session.stamp(5), 12);
     }
 
     #[test]
@@ -1284,9 +1704,24 @@ mod tests {
             backend.classify(429, &body, &headers, 1_000),
             Outcome::ModelQuotaExhausted { until_ms: 60_000 }
         );
-        // A retry delay without a quota reason is a rate limit: no cooling, no rotation.
+        // A retry delay without a reason is not a stated quota: no cooling, no rotation.
         assert_eq!(backend.classify(429, &delay, &headers, 1_000), Outcome::Ok);
         assert!(!backend.failover_on(429, &delay));
+        let rate = json!({"error": {"details": [
+            {"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": "RATE_LIMIT_EXCEEDED"},
+            {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "4s"}
+        ]}})
+        .to_string();
+        assert!(backend.failover_on(429, &rate));
+        assert_eq!(
+            backend.classify(429, &rate, &headers, 1_000),
+            Outcome::ModelQuotaExhausted { until_ms: 5_000 }
+        );
+        let credits = json!({"error": {"details": [
+            {"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": "INSUFFICIENT_G1_CREDITS_BALANCE"}
+        ]}})
+        .to_string();
+        assert!(backend.failover_on(429, &credits));
         let bare = json!({"error": {"code": 429, "status": "RESOURCE_EXHAUSTED"}}).to_string();
         assert_eq!(backend.classify(429, &bare, &headers, 1_000), Outcome::Ok);
         assert!(!backend.failover_on(429, &bare));
@@ -1307,6 +1742,11 @@ mod tests {
         assert!(backend.accepts_client(&headers, &json!({})));
         assert_eq!(backend.classify(403, "", &headers, 60_000), Outcome::AuthFailed);
         assert!(!backend.accepts_client(&headers, &json!({})), "two 403s in the window trip it");
+        let fresh = AntigravityBackend::new(0, test_admission());
+        assert_eq!(fresh.stream_failure_outcome("tos_violation", 0), Some(Outcome::AuthFailed));
+        assert_eq!(fresh.stream_failure_outcome("overloaded", 0), None);
+        assert_eq!(fresh.stream_failure_outcome("permission_denied", 1), Some(Outcome::AuthFailed));
+        assert!(!fresh.accepts_client(&headers, &json!({})), "in-band refusals count too");
         assert_eq!(backend.classify(503, "", &headers, 0), Outcome::Transient);
         assert_eq!(backend.classify(400, "", &headers, 0), Outcome::Ok);
         assert_eq!(

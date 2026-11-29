@@ -810,8 +810,10 @@ async fn attempt_account(
         serde_json::to_vec(&outbound_body).unwrap_or_else(|_| body_bytes.to_vec())
     };
 
-    let mut response = match state
-        .client
+    let client = backend
+        .http_client(&account)
+        .unwrap_or_else(|| state.client.clone());
+    let mut response = match client
         .post(&url)
         .headers(headers.clone())
         .body(outbound_bytes)
@@ -854,8 +856,7 @@ async fn attempt_account(
             tracing::warn!(request_id = %request_id, backend = %selection.backend.as_str(), "usage.stream_option_unsupported");
             let retry_bytes =
                 serde_json::to_vec(&fallback_body).unwrap_or_else(|_| body_bytes.to_vec());
-            response = match state
-                .client
+            response = match client
                 .post(&url)
                 .headers(headers)
                 .body(retry_bytes)
@@ -1014,6 +1015,9 @@ async fn attempt_account(
                 &format!("{model} until {until_ms}"),
             );
         }
+        if matches!(outcome, Outcome::AuthFailed) || status == StatusCode::UNAUTHORIZED {
+            backend.account_refused(&selection.account_id);
+        }
         if let Some(new_status) = {
             let mut pool = state.pool.lock().unwrap();
             pool.report(&selection.account_id, outcome.clone())
@@ -1122,6 +1126,20 @@ async fn attempt_account(
         let mut held: VecDeque<axum::body::Bytes> = VecDeque::new();
         if is_stream {
             hold_until_output(&mut stream, &mut finish, &mut held).await;
+        }
+        if let Some(code) = finish.tap.failure_before_output().map(str::to_string)
+            && let Some(outcome) = backend.stream_failure_outcome(&code, now_ms())
+        {
+            if matches!(outcome, Outcome::AuthFailed) {
+                backend.account_refused(&selection.account_id);
+                logging::log_account_state(
+                    &selection.account_id,
+                    label,
+                    "auth_error",
+                    &format!("upstream refused the account in the stream ({code})"),
+                );
+            }
+            report_outcome(state, &selection.account_id, outcome);
         }
         if let Some(code) = finish.tap.overload_before_output().map(str::to_string) {
             logging::log_overload_failover(

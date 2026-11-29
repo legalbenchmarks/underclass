@@ -22,7 +22,7 @@ ratatui = { version = "0.30.2", default-features = false, features = ["crossterm
 reqwest = { version = "0.13.5", features = ["blocking", "form", "json", "stream"] }
 rusqlite = { version = "0.40.2", features = ["bundled"] }
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.151"
+serde_json = { version = "1.0.151", features = ["preserve_order"] }
 sha2 = "0.11.0"
 thiserror = "2.0.20"
 tokio = { version = "1.53.1", features = ["full"] }

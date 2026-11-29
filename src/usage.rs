@@ -81,6 +81,17 @@ pub fn gemini_counts(value: &Value) -> Option<TokenCounts> {
 /// The sanitized code of a Gemini (Google RPC) error object. Google reports a numeric `code` and
 /// a `status` name; an unavailable model is reported as an overload, so the pool fails over.
 pub fn gemini_error_code(error: &Value) -> Option<String> {
+    let tos = error
+        .get("details")
+        .and_then(Value::as_array)
+        .is_some_and(|details| {
+            details
+                .iter()
+                .any(|d| d.get("reason").and_then(Value::as_str) == Some("TOS_VIOLATION"))
+        });
+    if tos {
+        return Some("tos_violation".into());
+    }
     let status = error.get("status").and_then(Value::as_str)?;
     if status.eq_ignore_ascii_case("UNAVAILABLE") {
         return Some("overloaded".into());
@@ -571,6 +582,14 @@ impl UsageTap {
         self.saw_output || self.terminal.is_some() || self.committed
     }
 
+    /// The sanitized code of a failure the body reported before any output, if any.
+    pub fn failure_before_output(&self) -> Option<&str> {
+        match &self.terminal {
+            Some((StreamOutcome::Failed, Some(code))) if !self.saw_output => Some(code),
+            _ => None,
+        }
+    }
+
     /// @cc [owner:ghuntley,label:proxy] overload-before-output
     /// `overload_before_output` MUST return the sanitized code only when the first terminal event
     /// is `failed` with a capacity code (`is_overload_code`) and no output event preceded it;
@@ -635,6 +654,21 @@ impl UsageTap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gemini_in_band_errors_are_classified() {
+        let tos = serde_json::json!({"code": 403, "status": "PERMISSION_DENIED", "details": [
+            {"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": "TOS_VIOLATION"}
+        ]});
+        assert_eq!(gemini_error_code(&tos).as_deref(), Some("tos_violation"));
+        let busy = serde_json::json!({"code": 503, "status": "UNAVAILABLE"});
+        assert_eq!(gemini_error_code(&busy).as_deref(), Some("overloaded"));
+        let mut tap = UsageTap::new(true, UsageDialect::Gemini);
+        tap.feed(b"data: {\"error\": {\"code\": 403, \"status\": \"PERMISSION_DENIED\", \"details\": [{\"reason\": \"TOS_VIOLATION\"}]}}\n\n");
+        assert_eq!(tap.failure_before_output(), Some("tos_violation"));
+        assert!(tap.decided());
+        assert_eq!(tap.overload_before_output(), None);
+    }
 
     #[test]
     fn usage_object_is_captured_from_stream_and_body() {

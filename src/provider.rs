@@ -138,6 +138,22 @@ pub trait Backend: Send + Sync {
         None
     }
 
+    /// The HTTP client for this account's upstream requests; `None` (the default) uses the
+    /// proxy's shared client.
+    fn http_client(&self, _account: &Account) -> Option<reqwest::Client> {
+        None
+    }
+
+    /// Told when the upstream refused the account (`AuthFailed`), so a backend can drop state
+    /// tied to it, such as its connections.
+    fn account_refused(&self, _account_id: &str) {}
+
+    /// How a failure that a 2xx body reported before any output affects the account. `None`
+    /// (the default) leaves the account as it is; the stream still reaches the client.
+    fn stream_failure_outcome(&self, _code: &str, _now_ms: i64) -> Option<Outcome> {
+        None
+    }
+
     fn classify(&self, status: u16, _body: &str, headers: &HeaderMap, now_ms: i64) -> Outcome {
         crate::health::classify(status, headers, self.default_cooldown_ms(), now_ms)
     }
