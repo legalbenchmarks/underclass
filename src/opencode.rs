@@ -269,11 +269,12 @@ pub fn exclude_served(models: Vec<ModelInfo>, served: &HashSet<String>) -> Vec<M
         .collect()
 }
 
-/// Model ids that every other backend's stored catalog serves.
+/// Model ids that every other backend's stored catalog serves on OpenCode's surface. Antigravity
+/// serves only the Gemini surface, so its catalog never takes a model from OpenCode's.
 pub fn served_elsewhere(store: &crate::store::Store) -> HashSet<String> {
     BackendId::all()
         .into_iter()
-        .filter(|b| *b != BackendId::OpenCode)
+        .filter(|b| *b != BackendId::OpenCode && *b != BackendId::Antigravity)
         .flat_map(|b| store.catalog(b))
         .map(|m| m.id)
         .collect()

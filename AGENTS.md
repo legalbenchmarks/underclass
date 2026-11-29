@@ -4,7 +4,7 @@ Guidance for AI coding agents (and humans) working in this repository.
 
 ## What this is
 
-`underclass` is a local LLM proxy that pools multiple ChatGPT/Codex, GitHub Copilot, Claude Code and OpenCode Go subscriptions behind one OpenAI-compatible endpoint (`/v1/responses`, `/v1/chat/completions`, `/v1/models`). It keeps sessions sticky per subscription via the prompt cache key, takes quota-exhausted subscriptions out of rotation until their window resets, and fails fast with `429` + earliest reset time when the whole pool is exhausted. Architecture decisions live in `docs/adr/` - read `docs/adr/0010-unprefixed-routing-flat-pool.md` first for the core model.
+`underclass` is a local LLM proxy that pools multiple ChatGPT/Codex, GitHub Copilot, Claude Code, Google Antigravity and OpenCode Go subscriptions behind one endpoint (OpenAI `/v1/responses`, `/v1/chat/completions`, `/v1/models`; Anthropic `/v1/messages`; Gemini `/v1beta/models/{model}:{action}`). It keeps sessions sticky per subscription via the prompt cache key, takes quota-exhausted subscriptions out of rotation until their window resets, and fails fast with `429` + earliest reset time when the whole pool is exhausted. Architecture decisions live in `docs/adr/` - read `docs/adr/0010-unprefixed-routing-flat-pool.md` first for the core model.
 
 ## Commands
 
@@ -53,7 +53,7 @@ Use the `code-contracts` skill for every code change and code review. Follow its
 
 - Every non-trivial architectural decision gets a MADR record in `docs/adr/NNNN-title.md` (Status / Context / Decision / Consequences).
 - Superseding a decision: mark the old ADR `Superseded by NNNN`, write the new one. Never delete ADRs.
-- Index: 0001 Rust/Axum - 0002 Hegel PBT, no mutation testing - 0003 prompt-cache-key stickiness - 0004 health state machine + fail-fast - 0005 SQLite store - 0006 tracing/correlation IDs - 0007 config-driven catalog - 0008 JSONC-safe merge - 0009 device-code onboarding - 0010 unprefixed routing, flat pool - 0011 GitHub Copilot backend - 0018 recoverable credential rejection - 0019 scheduled refresh token rotation - 0020 manual Codex reset redemption - 0021 stream outcome accounting + long-range capacity statistics - 0022 failover on overload before output - 0023 Claude Code subscription backend (Anthropic surface) - 0024 surface-partitioned routing - 0025 free-plan gate - 0026 classified token refresh failures - 0027 renewal-first placement with an in-flight cap - 0028 OpenCode Go backend (API key, session header, usage API).
+- Index: 0001 Rust/Axum - 0002 Hegel PBT, no mutation testing - 0003 prompt-cache-key stickiness - 0004 health state machine + fail-fast - 0005 SQLite store - 0006 tracing/correlation IDs - 0007 config-driven catalog - 0008 JSONC-safe merge - 0009 device-code onboarding - 0010 unprefixed routing, flat pool - 0011 GitHub Copilot backend - 0018 recoverable credential rejection - 0019 scheduled refresh token rotation - 0020 manual Codex reset redemption - 0021 stream outcome accounting + long-range capacity statistics - 0022 failover on overload before output - 0023 Claude Code subscription backend (Anthropic surface) - 0024 surface-partitioned routing - 0025 free-plan gate - 0026 classified token refresh failures - 0027 renewal-first placement with an in-flight cap - 0028 OpenCode Go backend (API key, session header, usage API) - 0029 Google Antigravity backend over a Gemini API surface (Hub wire format, ban protections).
 
 ## Config files agents may edit
 

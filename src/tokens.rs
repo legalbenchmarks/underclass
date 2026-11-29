@@ -56,6 +56,15 @@ impl From<crate::claude::AuthError> for TokenError {
     }
 }
 
+impl From<crate::antigravity::AuthError> for TokenError {
+    fn from(error: crate::antigravity::AuthError) -> Self {
+        match error {
+            crate::antigravity::AuthError::TokenEndpoint(detail) => Self::TokenEndpoint(detail),
+            other => Self::RefreshFailed(other.to_string()),
+        }
+    }
+}
+
 impl TokenError {
     pub fn endpoint(&self) -> Option<&crate::oauth::TokenEndpointError> {
         match self {
@@ -167,7 +176,7 @@ impl TokenManager {
                 }
                 self.refresh_if_expiring(&account.id).await
             }
-            crate::models::BackendId::Claude => {
+            crate::models::BackendId::Claude | crate::models::BackendId::Antigravity => {
                 if let Some(token) = &account.access_token {
                     if account
                         .expires_at
@@ -274,6 +283,23 @@ impl TokenManager {
                     expires_at,
                     chatgpt_account_id.as_deref(),
                     residency.as_deref(),
+                );
+                Ok(tokens.access_token)
+            }
+            crate::models::BackendId::Antigravity => {
+                let tokens = crate::antigravity::refresh(&self.client, &refresh_token)
+                    .await
+                    .map_err(TokenError::from)?;
+                let expires_at = now_ms() + (tokens.expires_in.unwrap_or(3600) as i64) * 1000;
+                // Google keeps the refresh token unless it says otherwise: store a new one only
+                // when the response carries one.
+                self.store.update_tokens(
+                    account_id,
+                    tokens.refresh_token.as_deref(),
+                    Some(&tokens.access_token),
+                    expires_at,
+                    None,
+                    None,
                 );
                 Ok(tokens.access_token)
             }

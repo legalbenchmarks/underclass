@@ -32,6 +32,8 @@ const PRE_OUTPUT_HOLD_BYTES: usize = 1024 * 1024;
 const STRIPPED_CLIENT_HEADERS: &[&str] = &[
     "authorization",
     "x-api-key",
+    "x-goog-api-key",
+    "x-goog-user-project",
     "cookie",
     "host",
     "content-length",
@@ -86,6 +88,69 @@ struct UsageFinish {
     detail: &'static str,
     /// Learns the account's plan from the body's usage object, for backends that report it.
     plan: PlanHook,
+    /// Applies the backend's verdict on a failure the body reported (`stream_failure_outcome`).
+    refusal: RefusalHook,
+}
+
+struct RefusalHook {
+    backend: Arc<dyn crate::provider::Backend>,
+    pool: Arc<Mutex<PoolCore>>,
+    account_id: String,
+    label: String,
+    /// The verdict was applied; it is applied at most once per attempt.
+    applied: bool,
+    /// Whether whole (non-streamed) bodies are checked as they arrive. Only backends that
+    /// transform their body set it: their whole body arrives as one chunk, so the check parses
+    /// it once.
+    check_whole_body: bool,
+}
+
+impl RefusalHook {
+    /// @cc [owner:ghuntley,label:proxy] body-failure-verdict
+    /// When a 2xx body reports a failure code, streamed or whole, the backend's
+    /// `stream_failure_outcome` verdict MUST be applied to the account as soon as the proxy sees
+    /// the complete failure (after the pre-output hold, or after the chunk that completes it),
+    /// and again when the body is dropped only if it was not applied yet: exactly once per
+    /// attempt (status persisted, `account_refused` told on `AuthFailed`). The body already sent
+    /// to the client is never replayed.
+    fn apply(&mut self, store: &Store, code: &str) {
+        if self.applied {
+            return;
+        }
+        self.applied = true;
+        let Some(outcome) = self.backend.stream_failure_outcome(code, now_ms()) else {
+            return;
+        };
+        if matches!(outcome, Outcome::AuthFailed) {
+            self.backend.account_refused(&self.account_id);
+            logging::log_account_state(
+                &self.account_id,
+                Some(&self.label),
+                "auth_error",
+                &format!("upstream refused the account in the response body ({code})"),
+            );
+        }
+        let mut pool = self.pool.lock().unwrap();
+        if let Some(new_status) = pool.report(&self.account_id, outcome) {
+            let reset_at = pool
+                .account(&self.account_id)
+                .map(|a| a.reset_at)
+                .unwrap_or(0);
+            store.update_account_status(&self.account_id, new_status, reset_at);
+        }
+    }
+}
+
+impl UsageFinish {
+    /// Applies the backend's verdict once the body has reported a complete failure.
+    fn check_refusal(&mut self) {
+        if self.refusal.applied {
+            return;
+        }
+        if let Some(code) = self.tap.failure_code(self.refusal.check_whole_body) {
+            self.refusal.apply(&self.store, &code);
+        }
+    }
 }
 
 struct PlanHook {
@@ -117,6 +182,11 @@ impl Drop for UsageFinish {
         self.plan
             .learn(&self.store, self.tap.usage_object().as_ref());
         let report = self.tap.report(self.ended.unwrap_or(StreamEnd::Dropped));
+        if report.outcome == StreamOutcome::Failed
+            && let Some(code) = report.error_code.as_deref()
+        {
+            self.refusal.apply(&self.store, code);
+        }
         let duration_ms = (now_ms() - self.record.ts).max(0);
         self.record.duration_ms = Some(duration_ms);
         self.record.stream_outcome = Some(report.outcome.as_str().to_string());
@@ -251,9 +321,10 @@ fn usage_is_stream(body: &Value, content_type: &[u8]) -> bool {
 }
 
 /// @cc [owner:ghuntley,label:security] proxy-key-gate
-/// When a proxy key is configured, requests to `/v1/*` MUST be rejected with 401 unless the
-/// `Authorization` header carries exactly `Bearer <proxy_key>`, or the `x-api-key` header
-/// carries exactly `<proxy_key>`. When no key is configured (localhost-only mode) requests pass.
+/// When a proxy key is configured, requests to `/v1/*` and `/v1beta/*` MUST be rejected with 401
+/// unless the `Authorization` header carries exactly `Bearer <proxy_key>`, or the `x-api-key` or
+/// `x-goog-api-key` header carries exactly `<proxy_key>`. When no key is configured
+/// (localhost-only mode) requests pass.
 pub async fn require_proxy_key(
     State(state): State<Arc<AppState>>,
     req: Request,
@@ -267,10 +338,12 @@ pub async fn require_proxy_key(
             .and_then(|v| v.strip_prefix("Bearer "))
             .map(str::to_string)
             .or_else(|| {
-                req.headers()
-                    .get("x-api-key")
-                    .and_then(|v| v.to_str().ok())
-                    .map(str::to_string)
+                ["x-api-key", "x-goog-api-key"].iter().find_map(|name| {
+                    req.headers()
+                        .get(*name)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string)
+                })
             });
         match provided {
             Some(key) if key == *expected => {}
@@ -373,6 +446,11 @@ pub async fn messages(State(state): State<Arc<AppState>>, req: Request) -> Respo
     run(state, req, Surface::Anthropic).await
 }
 
+/// The Gemini API surface (`/v1beta/models/{model}:{action}`). The model comes from the route.
+pub async fn gemini(State(state): State<Arc<AppState>>, req: Request) -> Response {
+    run(state, req, Surface::Gemini).await
+}
+
 /// @cc [owner:ghuntley,label:proxy] surface-client-admission
 /// A request MUST be rejected with 403 before any pooled credential is used when no backend
 /// serving the requested surface admits it as a client.
@@ -413,7 +491,7 @@ async fn run(state: Arc<AppState>, req: Request, surface: Surface) -> Response {
         .unwrap_or_else(|| path.clone());
     // The Anthropic API is called with the client's own query string (`?beta=true`).
     let target = match surface {
-        Surface::Anthropic => req
+        Surface::Anthropic | Surface::Gemini => req
             .uri()
             .path_and_query()
             .map(|value| value.as_str().to_string())
@@ -455,23 +533,57 @@ async fn run(state: Arc<AppState>, req: Request, surface: Surface) -> Response {
     };
 
     if !surface_accepts_client(&state, surface, &client_headers, &body) {
+        let message = match surface {
+            Surface::Gemini => {
+                "this endpoint is paused by the pool's circuit breaker; see the server log"
+            }
+            _ => "this endpoint only accepts official Claude Code clients",
+        };
         return attach_request_id(
-            error_response(
-                StatusCode::FORBIDDEN,
-                "this endpoint only accepts official Claude Code clients",
-                "client_not_allowed",
-            ),
+            error_response(StatusCode::FORBIDDEN, message, "client_not_allowed"),
             &request_id,
         );
     }
 
-    let model = crate::models::normalize_model_name(
-        body.get("model")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default(),
-    );
+    let model = match surface {
+        Surface::Gemini => {
+            // A bare family (`gemini-4-neon`, as the Gemini SDKs and `agy` send it) resolves to
+            // the served thinking-level variant (`gemini-4-neon-high`).
+            let requested = crate::gemini::model_from_path(&path);
+            let pool = state.pool.lock().unwrap();
+            crate::gemini::resolve_variant(&requested, &body, |m| {
+                pool.serves_on_surface(m, Surface::Gemini)
+            })
+        }
+        _ => crate::models::normalize_model_name(
+            body.get("model")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default(),
+        ),
+    };
+    if surface == Surface::Gemini && !crate::gemini::action_allowed(&path) {
+        return attach_request_id(
+            error_response(
+                StatusCode::NOT_FOUND,
+                "this endpoint serves generateContent and streamGenerateContent only",
+                "not_found",
+            ),
+            &request_id,
+        );
+    }
+    if surface == Surface::Gemini && !crate::gemini::model_allowed(&model) {
+        return attach_request_id(
+            error_response(
+                StatusCode::NOT_FOUND,
+                "this endpoint serves Gemini models only (gemini-*)",
+                "model_not_found",
+            ),
+            &request_id,
+        );
+    }
     let sticky = match surface {
         Surface::Anthropic => crate::claude::sticky_key(&client_headers, &body),
+        Surface::Gemini => crate::gemini::sticky_key(&client_headers, &body),
         Surface::OpenAI => extract_sticky_key(&body, session_header.as_deref()),
     };
 
@@ -657,12 +769,16 @@ async fn run(state: Arc<AppState>, req: Request, surface: Surface) -> Response {
 /// or 403, and the first successful upstream response MUST be returned
 /// to the client; a 2xx stream that fails with a capacity code before any output is not successful:
 /// the account MUST be excluded for the rest of the request (without changing its health) and
-/// the next account tried. Upstream error bodies MUST be preserved and
+/// the next account tried, unless the backend opts out (`Backend::replay_on_overload`), in which
+/// case the stream reaches the client as it came. Upstream error bodies MUST be preserved and
 /// returned when every attempt fails (or a 503 `pool_exhausted` error when no upstream response
-/// was ever received). An upstream 401 or 403 MUST trigger exactly one forced token refresh and one
-/// same-account retry per request; a second 401 or 403 MUST classify the account `AuthFailed` and
-/// fail over. A failed refresh MUST fail over and report `tokens::refresh_failure_outcome`, so only
-/// a rejected credential marks the account `auth_error`.
+/// was ever received). An upstream status for which the backend asks a refresh
+/// (`Backend::refresh_on_status`, 401 and 403 by default) MUST trigger exactly one forced token
+/// refresh and one same-account retry per request; a second such status MUST be classified by the
+/// backend and fail over when the backend allows it (`Backend::failover_on`). A failed refresh MUST fail over and report
+/// `tokens::refresh_failure_outcome`, so only a rejected credential marks the account
+/// `auth_error`. A non-2xx response the backend does not fail over (`Backend::failover_on`) MUST
+/// be returned to the client as it came.
 async fn attempt_account(
     state: &Arc<AppState>,
     request_id: &str,
@@ -691,9 +807,40 @@ async fn attempt_account(
     };
     let label = Some(account.label.as_str());
 
-    {
-        let mut pool = state.pool.lock().unwrap();
-        pool.acquire(&selection.account_id);
+    // One wait budget for the slot and the send time together.
+    let admission_deadline = backend
+        .admission()
+        .map(|a| now_ms().saturating_add(a.max_wait_ms.max(0)))
+        .unwrap_or(i64::MAX);
+    match backend.admission() {
+        Some(admission) => match admit(
+            state,
+            &*backend,
+            &selection.account_id,
+            model,
+            admission,
+            admission_deadline,
+        )
+        .await
+        {
+            Admit::Admitted => {}
+            Admit::Ineligible => return Attempt::Failover(None),
+            Admit::TimedOut => {
+                tracing::warn!(request_id = %request_id, backend = %selection.backend.as_str(), "admission.timed_out");
+                return Attempt::Respond(attach_request_id(
+                    error_response(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        "this subscription is at its concurrency limit; retry shortly",
+                        "admission_timeout",
+                    ),
+                    request_id,
+                ));
+            }
+        },
+        None => {
+            let mut pool = state.pool.lock().unwrap();
+            pool.acquire(&selection.account_id);
+        }
     }
     let guard = InflightGuard {
         pool: state.pool.clone(),
@@ -757,12 +904,55 @@ async fn attempt_account(
         // The upstream validates the client's own body, so it travels byte for byte.
         body_bytes.to_vec()
     } else {
-        backend.prepare_body(&mut outbound_body);
+        backend.prepare_body_for(
+            &mut outbound_body,
+            &crate::provider::BodyContext {
+                account: &account,
+                sticky,
+                model,
+                target,
+            },
+        );
         serde_json::to_vec(&outbound_body).unwrap_or_else(|_| body_bytes.to_vec())
     };
 
-    let mut response = match state
-        .client
+    let client = backend
+        .http_client(&account)
+        .unwrap_or_else(|| state.client.clone());
+    if let Some(admission) = backend.admission() {
+        // The grant re-checks eligibility (the account may have been refused, cooled for the
+        // model, or the breaker tripped while this request waited for its slot or its token),
+        // and nothing that can block stands between the grant and the send below.
+        match pace_dispatch(
+            state,
+            &*backend,
+            &selection.account_id,
+            model,
+            admission.min_interval_ms,
+            admission_deadline,
+        )
+        .await
+        {
+            Admit::Admitted => {}
+            Admit::Ineligible => {
+                drop(guard);
+                return Attempt::Failover(None);
+            }
+            Admit::TimedOut => {
+                tracing::warn!(request_id = %request_id, backend = %selection.backend.as_str(), "admission.pacing_timed_out");
+                drop(guard);
+                return Attempt::Respond(attach_request_id(
+                    error_response(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        "this subscription is at its request rate limit; retry shortly",
+                        "admission_timeout",
+                    ),
+                    request_id,
+                ));
+            }
+        }
+    }
+    let mut response = match client
         .post(&url)
         .headers(headers.clone())
         .body(outbound_bytes)
@@ -805,8 +995,7 @@ async fn attempt_account(
             tracing::warn!(request_id = %request_id, backend = %selection.backend.as_str(), "usage.stream_option_unsupported");
             let retry_bytes =
                 serde_json::to_vec(&fallback_body).unwrap_or_else(|_| body_bytes.to_vec());
-            response = match state
-                .client
+            response = match client
                 .post(&url)
                 .headers(headers)
                 .body(retry_bytes)
@@ -868,8 +1057,7 @@ async fn attempt_account(
         );
     }
 
-    if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
-        && refreshed.insert(selection.account_id.clone())
+    if backend.refresh_on_status(status.as_u16()) && refreshed.insert(selection.account_id.clone())
     {
         let body_text = response.text().await.unwrap_or_default();
         let mut record = usage_record(
@@ -939,6 +1127,7 @@ async fn attempt_account(
             ));
         }
         let outcome = backend.classify(status.as_u16(), &body_text, &resp_headers, now_ms());
+        let failover = backend.failover_on(status.as_u16(), &body_text);
         let transient_backoff = matches!(outcome, Outcome::Transient)
             .then(|| backend.transient_backoff_until_ms(&resp_headers, now_ms()))
             .flatten();
@@ -965,19 +1154,25 @@ async fn attempt_account(
                 &format!("{model} until {until_ms}"),
             );
         }
-        if let Some(new_status) = {
+        if matches!(outcome, Outcome::AuthFailed) || status == StatusCode::UNAUTHORIZED {
+            backend.account_refused(&selection.account_id);
+        }
+        // The transition and its persistence happen under one pool lock, so a concurrent
+        // refusal can never be overwritten by this attempt's older result.
+        if let Some(_changed) = {
             let mut pool = state.pool.lock().unwrap();
-            pool.report(&selection.account_id, outcome.clone())
-        } {
-            let reset_at = {
-                let pool = state.pool.lock().unwrap();
-                pool.account(&selection.account_id)
+            let change = pool.report(&selection.account_id, outcome.clone());
+            if let Some(new_status) = change {
+                let reset_at = pool
+                    .account(&selection.account_id)
                     .map(|a| a.reset_at)
-                    .unwrap_or(0)
-            };
-            state
-                .store
-                .update_account_status(&selection.account_id, new_status, reset_at);
+                    .unwrap_or(0);
+                state
+                    .store
+                    .update_account_status(&selection.account_id, new_status, reset_at);
+            }
+            change
+        } {
             match &outcome {
                 Outcome::QuotaExhausted { until_ms } => {
                     logging::log_account_state(
@@ -1024,7 +1219,9 @@ async fn attempt_account(
                 .to_string(),
             body_text,
         );
-        if transient_backoff.is_some() {
+        if !failover {
+            Attempt::Respond(attach_request_id(replay, request_id))
+        } else if transient_backoff.is_some() {
             Attempt::Overloaded {
                 account_id: selection.account_id.clone(),
                 replay,
@@ -1039,8 +1236,15 @@ async fn attempt_account(
             .cloned()
             .unwrap_or(http::HeaderValue::from_static("application/json"));
         let status_code = status;
-        let is_stream = usage_is_stream(&outbound_body, content_type.as_bytes());
-        let mut stream = response.bytes_stream();
+        let is_stream = usage_is_stream(&outbound_body, content_type.as_bytes())
+            || crate::gemini::is_stream_target(target);
+        let transform = backend.response_transform(target, is_stream);
+        let has_transform = transform.is_some();
+        let mut stream: futures::stream::BoxStream<'static, reqwest::Result<axum::body::Bytes>> =
+            match transform {
+                Some(transform) => transformed(response.bytes_stream(), transform).boxed(),
+                None => response.bytes_stream().boxed(),
+            };
         let mut finish = UsageFinish {
             store: state.store.clone(),
             logs: state.logs.clone(),
@@ -1062,12 +1266,23 @@ async fn attempt_account(
                 account_id: selection.account_id.clone(),
                 current: account.plan.clone(),
             },
+            refusal: RefusalHook {
+                backend: backend.clone(),
+                pool: state.pool.clone(),
+                account_id: selection.account_id.clone(),
+                label: account.label.clone(),
+                applied: false,
+                check_whole_body: has_transform,
+            },
         };
         let mut held: VecDeque<axum::body::Bytes> = VecDeque::new();
         if is_stream {
             hold_until_output(&mut stream, &mut finish, &mut held).await;
         }
-        if let Some(code) = finish.tap.overload_before_output().map(str::to_string) {
+        finish.check_refusal();
+        if backend.replay_on_overload()
+            && let Some(code) = finish.tap.overload_before_output().map(str::to_string)
+        {
             logging::log_overload_failover(
                 request_id,
                 model,
@@ -1129,6 +1344,7 @@ async fn attempt_account(
                 match stream.next().await {
                     Some(Ok(chunk)) => {
                         finish.tap.feed(&chunk);
+                        finish.check_refusal();
                         Some((
                             Ok::<_, std::io::Error>(chunk),
                             (stream, guard, finish, held),
@@ -1172,6 +1388,46 @@ async fn attempt_account(
     }
 }
 
+/// @cc [owner:ghuntley,label:proxy] response-transform-before-tap
+/// A backend's response transform MUST apply to every byte of a 2xx body before the usage tap, the
+/// pre-output hold, an overload replay and the client see it, and an upstream transport error
+/// MUST end the transformed stream after the bytes already emitted, without a `finish` flush.
+fn transformed<S>(
+    inner: S,
+    transform: Box<dyn crate::provider::BodyTransform>,
+) -> impl futures::Stream<Item = reqwest::Result<axum::body::Bytes>> + Send + 'static
+where
+    S: futures::Stream<Item = reqwest::Result<axum::body::Bytes>> + Send + Unpin + 'static,
+{
+    futures::stream::unfold(
+        Some((inner, transform)),
+        |state| async move {
+            let (mut inner, mut transform) = state?;
+            loop {
+                match inner.next().await {
+                    Some(Ok(chunk)) => {
+                        let out = transform.push(&chunk);
+                        if !out.is_empty() {
+                            return Some((
+                                Ok(axum::body::Bytes::from(out)),
+                                Some((inner, transform)),
+                            ));
+                        }
+                    }
+                    Some(Err(error)) => return Some((Err(error), None)),
+                    None => {
+                        let out = transform.finish();
+                        if out.is_empty() {
+                            return None;
+                        }
+                        return Some((Ok(axum::body::Bytes::from(out)), None));
+                    }
+                }
+            }
+        },
+    )
+}
+
 /// @cc [owner:ghuntley,label:proxy] pre-output-hold-bounded
 /// `hold_until_output` MUST buffer upstream chunks (fed to the tap, in order) only until the tap
 /// sees model output or a terminal event, the stream ends or errors, `PRE_OUTPUT_HOLD` elapses,
@@ -1203,6 +1459,115 @@ async fn hold_until_output<S>(
             }
             Err(_) => return,
         }
+    }
+}
+
+/// When each account last sent a request upstream, for `Backend::admission` pacing.
+fn last_dispatches() -> &'static Mutex<std::collections::HashMap<String, i64>> {
+    static LAST: std::sync::OnceLock<Mutex<std::collections::HashMap<String, i64>>> =
+        std::sync::OnceLock::new();
+    LAST.get_or_init(Default::default)
+}
+
+enum Admit {
+    Admitted,
+    /// The account stopped being eligible while the request waited (refused, cooling for the
+    /// model, or the backend closed its surface): the request moves on without a slot.
+    Ineligible,
+    TimedOut,
+}
+
+/// Whether the account can still take this request: Healthy, not cooling for the model, and
+/// admitted by its backend (for example, a breaker that has not tripped).
+fn still_eligible(
+    state: &Arc<AppState>,
+    backend: &dyn crate::provider::Backend,
+    account_id: &str,
+    model: &str,
+) -> bool {
+    if !backend.accepts_client(&HeaderMap::new(), &Value::Null) {
+        return false;
+    }
+    let now = now_ms();
+    let pool = state.pool.lock().unwrap();
+    pool.account(account_id)
+        .is_some_and(|a| a.status == AccountStatus::Healthy)
+        && !pool
+            .model_cooling_until(account_id, model)
+            .is_some_and(|until| until > now)
+}
+
+/// @cc [owner:ghuntley,label:proxy] admission-hard-limit
+/// `admit` MUST acquire the account's in-flight slot only while it holds fewer than
+/// `max_inflight` requests, checking and acquiring under the pool lock so two requests never
+/// both take the last slot. Before every grant, the first included, it MUST confirm the account
+/// is still eligible (`still_eligible`), else return `Ineligible` without a slot, and MUST
+/// return `TimedOut` without a slot once `deadline` has passed, judged by the time read while
+/// holding the lock. No lock is held across an await.
+async fn admit(
+    state: &Arc<AppState>,
+    backend: &dyn crate::provider::Backend,
+    account_id: &str,
+    model: &str,
+    admission: crate::provider::Admission,
+    deadline: i64,
+) -> Admit {
+    loop {
+        if !still_eligible(state, backend, account_id, model) {
+            return Admit::Ineligible;
+        }
+        {
+            let mut pool = state.pool.lock().unwrap();
+            if now_ms() > deadline {
+                return Admit::TimedOut;
+            }
+            let inflight = pool.accounts.get(account_id).map(|a| a.inflight).unwrap_or(0);
+            if inflight < admission.max_inflight.max(1) {
+                pool.acquire(account_id);
+                return Admit::Admitted;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+/// @cc [owner:ghuntley,label:proxy] admission-dispatch-spacing
+/// `pace_dispatch` MUST grant a send only when the account is still eligible and at least
+/// `min_interval_ms` have passed since its last granted send, checking eligibility first and
+/// then, under the pacing lock, the deadline and the spacing, and recording the grant time under
+/// that lock, so two requests never send within one interval however late a task wakes. The
+/// caller sends right after the grant with no blocking step between. It reserves nothing
+/// ahead, so a cancelled wait leaves no trace, MUST NOT hold a lock while it sleeps, and MUST
+/// return `TimedOut` once `deadline` has passed and `Ineligible` once the account is not.
+async fn pace_dispatch(
+    state: &Arc<AppState>,
+    backend: &dyn crate::provider::Backend,
+    account_id: &str,
+    model: &str,
+    min_interval_ms: i64,
+    deadline: i64,
+) -> Admit {
+    loop {
+        if !still_eligible(state, backend, account_id, model) {
+            return Admit::Ineligible;
+        }
+        let wait_ms = {
+            let mut last = last_dispatches().lock().unwrap();
+            let now = now_ms();
+            if now > deadline {
+                return Admit::TimedOut;
+            }
+            let previous = last.get(account_id).copied().unwrap_or(i64::MIN / 2);
+            let since = now.saturating_sub(previous);
+            if since >= min_interval_ms.max(0) {
+                last.insert(account_id.to_string(), now);
+                // Entries older than a minute can no longer delay anyone.
+                last.retain(|_, at| now.saturating_sub(*at) < 60_000.max(min_interval_ms));
+                return Admit::Admitted;
+            }
+            min_interval_ms - since
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(wait_ms.clamp(1, 1_000) as u64)).await;
     }
 }
 
@@ -1260,10 +1625,13 @@ fn observe_response(
     );
 }
 
-/// Reloads one account from the store into the pool, keeping its in-flight count.
+/// Reloads one account from the store into the pool, keeping its in-flight count. The store is
+/// read under the pool lock, which every status writer holds while it persists, so a refusal
+/// saved meanwhile cannot be replaced by an older snapshot.
 fn sync_account_from_store(state: &Arc<AppState>, account_id: &str) {
+    let mut pool = state.pool.lock().unwrap();
     if let Some(account) = state.store.get_account(account_id) {
-        state.pool.lock().unwrap().sync_account(account);
+        pool.sync_account(account);
     }
 }
 
@@ -1287,16 +1655,14 @@ fn report_refresh_failure(
     logging::log_account_state(account_id, label, state_name, &detail);
 }
 
+/// @cc [owner:ghuntley,label:proxy] status-persisted-under-pool-lock
+/// `report_outcome` MUST apply an outcome to the pool and persist the resulting status while
+/// holding the pool lock, so status writes reach the store in the order the pool made them and a
+/// later refusal is never overwritten by an earlier attempt's result.
 fn report_outcome(state: &Arc<AppState>, account_id: &str, outcome: Outcome) {
-    let status_change = {
-        let mut pool = state.pool.lock().unwrap();
-        pool.report(account_id, outcome)
-    };
-    if let Some(new_status) = status_change {
-        let reset_at = {
-            let pool = state.pool.lock().unwrap();
-            pool.account(account_id).map(|a| a.reset_at).unwrap_or(0)
-        };
+    let mut pool = state.pool.lock().unwrap();
+    if let Some(new_status) = pool.report(account_id, outcome) {
+        let reset_at = pool.account(account_id).map(|a| a.reset_at).unwrap_or(0);
         state
             .store
             .update_account_status(account_id, new_status, reset_at);
@@ -1365,6 +1731,97 @@ pub async fn models(State(state): State<Arc<AppState>>) -> Response {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn pacing_state() -> Arc<AppState> {
+        let store = Arc::new(Store::in_memory().unwrap());
+        let mut account = crate::flows::new_account(BackendId::Antigravity, "pace".into());
+        account.id = "acct-pace".into();
+        store.upsert_account(&account);
+        let pool = PoolCore::new(&store, Default::default());
+        let client = reqwest::Client::new();
+        Arc::new(AppState {
+            store: store.clone(),
+            pool: Arc::new(Mutex::new(pool)),
+            tokens: Arc::new(TokenManager::new(store, client.clone())),
+            backends: Arc::new(Default::default()),
+            client: client.clone(),
+            logs: Default::default(),
+            flows: Default::default(),
+            proxy_key: None,
+            ui_token: String::new(),
+            resets: Arc::new(crate::resets::ResetManager::new(client, String::new(), false)),
+            stream_usage_unsupported: Default::default(),
+            observations: Default::default(),
+            stats_retention_days: 1,
+        })
+    }
+
+    struct Open;
+    impl crate::provider::Backend for Open {
+        fn id(&self) -> BackendId {
+            BackendId::Antigravity
+        }
+        fn surfaces(&self) -> &'static [Surface] {
+            &[Surface::Gemini]
+        }
+        fn default_cooldown_ms(&self) -> i64 {
+            0
+        }
+        fn rewrite_url(&self, path: &str, _: &crate::models::Account) -> String {
+            path.into()
+        }
+        fn inject_headers(
+            &self,
+            _: &crate::models::Account,
+            _: &str,
+            _: Option<&str>,
+            _: &Value,
+            _: &HeaderMap,
+            _: &mut HeaderMap,
+        ) {
+        }
+    }
+
+    #[tokio::test]
+    async fn pacing_spaces_sends_and_honours_one_deadline() {
+        let state = pacing_state();
+        let far = now_ms() + 60_000;
+        assert!(matches!(
+            pace_dispatch(&state, &Open, "acct-pace", "m", 10_000, far).await,
+            Admit::Admitted
+        ));
+        // The next send would have to wait 10 s, but the deadline is 200 ms away.
+        let soon = now_ms() + 200;
+        let started = std::time::Instant::now();
+        assert!(matches!(
+            pace_dispatch(&state, &Open, "acct-pace", "m", 10_000, soon).await,
+            Admit::TimedOut
+        ));
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        // An expired deadline grants nothing, not even on the first check.
+        assert!(matches!(
+            admit(
+                &state,
+                &Open,
+                "acct-pace",
+                "m",
+                crate::provider::Admission { max_inflight: 2, min_interval_ms: 0, max_wait_ms: 0 },
+                now_ms() - 1,
+            )
+            .await,
+            Admit::TimedOut
+        ));
+        // A refused account is never granted.
+        state
+            .pool
+            .lock()
+            .unwrap()
+            .set_status("acct-pace", AccountStatus::AuthError, 0);
+        assert!(matches!(
+            pace_dispatch(&state, &Open, "acct-pace", "m", 0, far).await,
+            Admit::Ineligible
+        ));
+    }
 
     #[test]
     fn sticky_key_from_body_cache_key() {

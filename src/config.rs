@@ -14,6 +14,16 @@ pub struct FileConfig {
     pub codex_cooldown_ms: Option<u64>,
     pub opencode_cooldown_secs: Option<u64>,
     pub opencode_cooldown_ms: Option<u64>,
+    pub antigravity_cooldown_secs: Option<u64>,
+    pub antigravity_client_id: Option<String>,
+    pub antigravity_client_secret: Option<String>,
+    pub antigravity_hub_version: Option<String>,
+    pub antigravity_system_prefix: Option<String>,
+    pub antigravity_identity_filter: Option<bool>,
+    pub antigravity_max_inflight: Option<u32>,
+    pub antigravity_min_interval_ms: Option<i64>,
+    pub antigravity_max_wait_secs: Option<i64>,
+    pub antigravity_quota_poll_secs: Option<u64>,
     pub auto_codex_resets: Option<bool>,
     pub stats_retention_days: Option<i64>,
     pub inflight_cap: Option<u32>,
@@ -29,6 +39,12 @@ pub struct Config {
     pub copilot_cooldown_ms: i64,
     pub claude_cooldown_ms: i64,
     pub opencode_cooldown_ms: i64,
+    pub antigravity_cooldown_ms: i64,
+    pub antigravity: crate::antigravity::Settings,
+    pub antigravity_admission: crate::provider::Admission,
+    /// How often each Antigravity account's model list is read again; 0 (the default) reads it
+    /// only at sign-in and at startup, because frequent quota probes are linked to bans.
+    pub antigravity_quota_poll_secs: u64,
     pub stats_retention_days: i64,
     /// Requests in flight at which an account counts as full and new work spills elsewhere.
     pub inflight_cap: u32,
@@ -103,6 +119,38 @@ impl Config {
             .or(file_cfg.opencode_cooldown_secs.map(|s| s * 1000))
             .unwrap_or(DEFAULT_COOLDOWN_MS as u64) as i64;
 
+        let antigravity_cooldown_ms = file_cfg
+            .antigravity_cooldown_secs
+            .map(|s| s * 1000)
+            .unwrap_or(DEFAULT_COOLDOWN_MS as u64) as i64;
+        let env = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+        let antigravity = crate::antigravity::Settings {
+            client_id: env("UNDERCLASS_ANTIGRAVITY_CLIENT_ID")
+                .or(file_cfg.antigravity_client_id.clone()),
+            client_secret: env("UNDERCLASS_ANTIGRAVITY_CLIENT_SECRET")
+                .or(file_cfg.antigravity_client_secret.clone()),
+            hub_version: env("UNDERCLASS_ANTIGRAVITY_HUB_VERSION")
+                .or(file_cfg.antigravity_hub_version.clone()),
+            system_prefix: file_cfg.antigravity_system_prefix.clone(),
+            identity_filter: file_cfg.antigravity_identity_filter,
+        };
+
+        let antigravity_admission = crate::provider::Admission {
+            max_inflight: file_cfg
+                .antigravity_max_inflight
+                .unwrap_or(crate::antigravity::DEFAULT_MAX_INFLIGHT)
+                .max(1),
+            min_interval_ms: file_cfg
+                .antigravity_min_interval_ms
+                .unwrap_or(crate::antigravity::DEFAULT_MIN_INTERVAL_MS)
+                .max(0),
+            max_wait_ms: file_cfg
+                .antigravity_max_wait_secs
+                .map(|s| s.max(0) * 1000)
+                .unwrap_or(crate::antigravity::DEFAULT_MAX_WAIT_MS),
+        };
+        let antigravity_quota_poll_secs = file_cfg.antigravity_quota_poll_secs.unwrap_or(0);
+
         let auto_codex_resets = std::env::var("UNDERCLASS_AUTO_CODEX_RESETS")
             .ok()
             .and_then(|value| value.parse::<bool>().ok())
@@ -132,6 +180,10 @@ impl Config {
             copilot_cooldown_ms,
             claude_cooldown_ms,
             opencode_cooldown_ms,
+            antigravity_cooldown_ms,
+            antigravity,
+            antigravity_admission,
+            antigravity_quota_poll_secs,
             stats_retention_days,
             inflight_cap,
             data_dir,

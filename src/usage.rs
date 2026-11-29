@@ -19,6 +19,8 @@ pub enum UsageDialect {
     Chat,
     /// Anthropic Messages API: `message_start` carries input usage, `message_delta` output.
     Anthropic,
+    /// Gemini API: each chunk carries the running `usageMetadata`; the last one is final.
+    Gemini,
 }
 
 fn pair(value: &Value, input: &str, output: &str) -> Option<TokenCounts> {
@@ -51,7 +53,78 @@ pub fn usage_from_dialect(value: &Value, dialect: UsageDialect) -> Option<TokenC
                 output_tokens: usage.get("output_tokens").and_then(Value::as_i64)?,
             })
         }
+        UsageDialect::Gemini => gemini_counts(value),
     }
+}
+
+/// @cc [owner:ghuntley,label:accounting] gemini-usage-metadata
+/// `gemini_counts` MUST read a Gemini body's `usageMetadata`: input is `promptTokenCount`
+/// (which already includes cached tokens), output is `candidatesTokenCount` plus
+/// `thoughtsTokenCount` (each absent one counts 0, but at least one must be present). Negative or
+/// non-integer values, or no `promptTokenCount`, MUST yield None.
+pub fn gemini_counts(value: &Value) -> Option<TokenCounts> {
+    let usage = value.get("usageMetadata")?;
+    let input_tokens = usage.get("promptTokenCount")?.as_i64()?;
+    let candidates = usage.get("candidatesTokenCount").map(Value::as_i64);
+    let thoughts = usage.get("thoughtsTokenCount").map(Value::as_i64);
+    if candidates.is_none() && thoughts.is_none() {
+        return None;
+    }
+    let candidates = candidates.unwrap_or(Some(0))?;
+    let thoughts = thoughts.unwrap_or(Some(0))?;
+    (input_tokens >= 0 && candidates >= 0 && thoughts >= 0).then_some(TokenCounts {
+        input_tokens,
+        output_tokens: candidates + thoughts,
+    })
+}
+
+/// @cc [owner:ghuntley,label:accounting] gemini-terminal
+/// `gemini_terminal` MUST read a Gemini response chunk or body: a `promptFeedback.blockReason`
+/// is a failure `blocked_<reason>`; a candidate `finishReason` of `STOP` is completed,
+/// `MAX_TOKENS` incomplete (`max_tokens`), and any other set reason a failure carrying it,
+/// lowercased; with neither it returns None. Streamed and whole bodies MUST read the same way.
+pub fn gemini_terminal(value: &Value) -> Option<(StreamOutcome, Option<String>)> {
+    if let Some(reason) = value
+        .get("promptFeedback")
+        .and_then(|f| f.get("blockReason"))
+        .and_then(Value::as_str)
+        .filter(|r| *r != "BLOCK_REASON_UNSPECIFIED")
+    {
+        return Some((
+            StreamOutcome::Failed,
+            sanitize_code(&format!("blocked_{}", reason.to_ascii_lowercase())),
+        ));
+    }
+    let candidates = value.get("candidates").and_then(Value::as_array)?;
+    candidates.iter().find_map(|candidate| {
+        match candidate.get("finishReason").and_then(Value::as_str) {
+            None | Some("FINISH_REASON_UNSPECIFIED") => None,
+            Some("STOP") => Some((StreamOutcome::Completed, None)),
+            Some("MAX_TOKENS") => Some((StreamOutcome::Incomplete, Some("max_tokens".into()))),
+            Some(other) => Some((StreamOutcome::Failed, sanitize_code(&other.to_ascii_lowercase()))),
+        }
+    })
+}
+
+/// The sanitized code of a Gemini (Google RPC) error object. Google reports a numeric `code` and
+/// a `status` name; an unavailable model is reported as an overload, so the pool fails over.
+pub fn gemini_error_code(error: &Value) -> Option<String> {
+    let tos = error
+        .get("details")
+        .and_then(Value::as_array)
+        .is_some_and(|details| {
+            details
+                .iter()
+                .any(|d| d.get("reason").and_then(Value::as_str) == Some("TOS_VIOLATION"))
+        });
+    if tos {
+        return Some("tos_violation".into());
+    }
+    let status = error.get("status").and_then(Value::as_str)?;
+    if status.eq_ignore_ascii_case("UNAVAILABLE") {
+        return Some("overloaded".into());
+    }
+    sanitize_code(&status.to_ascii_lowercase())
 }
 
 /// How an upstream response body ended, as observed by the proxy while passing it through.
@@ -298,6 +371,7 @@ impl UsageTap {
             UsageDialect::Chat => self.finish_chat_event(parsed),
             UsageDialect::Responses => self.finish_responses_event(parsed),
             UsageDialect::Anthropic => self.finish_anthropic_event(parsed),
+            UsageDialect::Gemini => self.finish_gemini_event(parsed),
         }
         self.event_data.clear();
         self.event_name = None;
@@ -446,6 +520,40 @@ impl UsageTap {
         }
     }
 
+    /// @cc [owner:ghuntley,label:accounting] gemini-stream-events
+    /// `finish_gemini_event` MUST keep the latest `usageMetadata` counts, MUST treat a chunk with a
+    /// candidate part as model output, MUST treat an `error` object as a failure with
+    /// `gemini_error_code`, and MUST map a candidate's `finishReason`: `STOP` to completed,
+    /// `MAX_TOKENS` to incomplete, any other reason (safety, recitation, malformed call) to a
+    /// failure carrying that reason.
+    fn finish_gemini_event(&mut self, parsed: Option<Value>) {
+        let Some(value) = parsed else {
+            return;
+        };
+        if let Some(error) = value.get("error").filter(|e| !e.is_null()) {
+            self.set_terminal(StreamOutcome::Failed, gemini_error_code(error));
+            return;
+        }
+        if let Some(counts) = gemini_counts(&value) {
+            self.counts = Some(counts);
+            self.usage = value.get("usageMetadata").cloned();
+        }
+        let candidates = value.get("candidates").and_then(Value::as_array);
+        for candidate in candidates.into_iter().flatten() {
+            if candidate
+                .get("content")
+                .and_then(|c| c.get("parts"))
+                .and_then(Value::as_array)
+                .is_some_and(|parts| !parts.is_empty())
+            {
+                self.saw_output = true;
+            }
+        }
+        if let Some((outcome, code)) = gemini_terminal(&value) {
+            self.set_terminal(outcome, code);
+        }
+    }
+
     fn set_terminal(&mut self, outcome: StreamOutcome, code: Option<String>) {
         if self.terminal.is_none() {
             self.terminal = Some((outcome, code));
@@ -464,11 +572,20 @@ impl UsageTap {
         } else {
             match end {
                 StreamEnd::Eof if !self.stream => {
-                    let error = (!self.overflow)
+                    let body = (!self.overflow)
                         .then(|| serde_json::from_slice::<Value>(&self.buffer).ok())
-                        .flatten()
+                        .flatten();
+                    let error = body
+                        .as_ref()
                         .and_then(|v| v.get("error").filter(|e| !e.is_null()).cloned());
+                    let gemini = (self.dialect == UsageDialect::Gemini && error.is_none())
+                        .then(|| body.as_ref().and_then(gemini_terminal))
+                        .flatten();
                     match error {
+                        None if gemini.is_some() => gemini.unwrap_or((StreamOutcome::Completed, None)),
+                        Some(error) if self.dialect == UsageDialect::Gemini => {
+                            (StreamOutcome::Failed, gemini_error_code(&error))
+                        }
                         Some(error) => (StreamOutcome::Failed, error_code(&error)),
                         None => (StreamOutcome::Completed, None),
                     }
@@ -489,6 +606,45 @@ impl UsageTap {
     /// accepted the request.
     pub fn decided(&self) -> bool {
         self.saw_output || self.terminal.is_some() || self.committed
+    }
+
+    /// @cc [owner:ghuntley,label:accounting] tap-failure-code
+    /// `failure_code` MUST return the code of a failure the body has completely reported so far:
+    /// for a stream, its first terminal event when that is a failure; for a whole body, only when
+    /// `whole_body` is set, the failure `report` would give it at its end if it parses now.
+    pub fn failure_code(&self, whole_body: bool) -> Option<String> {
+        if self.stream {
+            return match &self.terminal {
+                Some((StreamOutcome::Failed, Some(code))) => Some(code.clone()),
+                _ => None,
+            };
+        }
+        if !whole_body || self.overflow || self.buffer.is_empty() {
+            return None;
+        }
+        let body = serde_json::from_slice::<Value>(&self.buffer).ok()?;
+        if let Some(error) = body.get("error").filter(|e| !e.is_null()) {
+            return if self.dialect == UsageDialect::Gemini {
+                gemini_error_code(error)
+            } else {
+                error_code(error)
+            };
+        }
+        if self.dialect != UsageDialect::Gemini {
+            return None;
+        }
+        match gemini_terminal(&body) {
+            Some((StreamOutcome::Failed, code)) => code,
+            _ => None,
+        }
+    }
+
+    /// The sanitized code of a failure the body reported before any output, if any.
+    pub fn failure_before_output(&self) -> Option<&str> {
+        match &self.terminal {
+            Some((StreamOutcome::Failed, Some(code))) if !self.saw_output => Some(code),
+            _ => None,
+        }
     }
 
     /// @cc [owner:ghuntley,label:proxy] overload-before-output
@@ -545,6 +701,7 @@ impl UsageTap {
                         output_tokens: usage.get("output_tokens").and_then(Value::as_i64)?,
                     })
                 }
+                UsageDialect::Gemini => gemini_counts(&value),
                 _ => usage_from_json(&value, self.dialect == UsageDialect::Chat),
             }
         }
@@ -554,6 +711,46 @@ impl UsageTap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gemini_blocks_and_finish_reasons_read_the_same_in_both_modes() {
+        let blocked = br#"{"promptFeedback": {"blockReason": "SAFETY"}}"#;
+        let mut stream = UsageTap::new(true, UsageDialect::Gemini);
+        stream.feed(b"data: ");
+        stream.feed(blocked);
+        stream.feed(b"\n\n");
+        let streamed = stream.report(StreamEnd::Eof);
+        let mut body = UsageTap::new(false, UsageDialect::Gemini);
+        body.feed(blocked);
+        let whole = body.report(StreamEnd::Eof);
+        assert_eq!(streamed.outcome, StreamOutcome::Failed);
+        assert_eq!(streamed.error_code.as_deref(), Some("blocked_safety"));
+        assert_eq!(whole.outcome, streamed.outcome);
+        assert_eq!(whole.error_code, streamed.error_code);
+        let mut safety = UsageTap::new(false, UsageDialect::Gemini);
+        safety.feed(br#"{"candidates": [{"finishReason": "SAFETY"}]}"#);
+        let report = safety.report(StreamEnd::Eof);
+        assert_eq!(report.outcome, StreamOutcome::Failed);
+        assert_eq!(report.error_code.as_deref(), Some("safety"));
+        let mut ok = UsageTap::new(false, UsageDialect::Gemini);
+        ok.feed(br#"{"candidates": [{"content": {"parts": [{"text": "x"}]}, "finishReason": "STOP"}]}"#);
+        assert_eq!(ok.report(StreamEnd::Eof).outcome, StreamOutcome::Completed);
+    }
+
+    #[test]
+    fn gemini_in_band_errors_are_classified() {
+        let tos = serde_json::json!({"code": 403, "status": "PERMISSION_DENIED", "details": [
+            {"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": "TOS_VIOLATION"}
+        ]});
+        assert_eq!(gemini_error_code(&tos).as_deref(), Some("tos_violation"));
+        let busy = serde_json::json!({"code": 503, "status": "UNAVAILABLE"});
+        assert_eq!(gemini_error_code(&busy).as_deref(), Some("overloaded"));
+        let mut tap = UsageTap::new(true, UsageDialect::Gemini);
+        tap.feed(b"data: {\"error\": {\"code\": 403, \"status\": \"PERMISSION_DENIED\", \"details\": [{\"reason\": \"TOS_VIOLATION\"}]}}\n\n");
+        assert_eq!(tap.failure_before_output(), Some("tos_violation"));
+        assert!(tap.decided());
+        assert_eq!(tap.overload_before_output(), None);
+    }
 
     #[test]
     fn usage_object_is_captured_from_stream_and_body() {

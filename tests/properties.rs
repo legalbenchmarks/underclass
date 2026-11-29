@@ -1325,3 +1325,182 @@ fn test_opencode_usage_never_shortens_cooling_or_heals_auth(tc: TestCase) {
         other => panic!("unexpected transition {other:?}"),
     }
 }
+
+/// Splits `bytes` at the drawn sizes and feeds each piece to `push`, then the rest.
+fn feed_split(bytes: &[u8], splits: &[usize], mut push: impl FnMut(&[u8])) {
+    let mut position = 0;
+    for size in splits {
+        if position >= bytes.len() {
+            break;
+        }
+        let end = (position + size).min(bytes.len());
+        push(&bytes[position..end]);
+        position = end;
+    }
+    push(&bytes[position..]);
+}
+
+#[hegel::test]
+fn test_antigravity_unwrap_independent_of_chunk_boundaries(tc: TestCase) {
+    use underclass::provider::BodyTransform;
+    let texts: Vec<String> = tc.draw(gs::vecs(gs::text().max_size(12)).max_size(5));
+    let crlf: bool = tc.draw(gs::booleans());
+    let splits: Vec<usize> =
+        tc.draw(gs::vecs(gs::integers::<usize>().min_value(1).max_value(30)).max_size(40));
+    let end = if crlf { "\r\n" } else { "\n" };
+    let mut body = String::new();
+    for text in &texts {
+        let inner = serde_json::json!({"candidates": [{"content": {"parts": [{"text": text}]}}]});
+        let event = serde_json::json!({"response": inner, "traceId": "t"});
+        body.push_str(&format!("data: {event}{end}{end}"));
+    }
+    body.push_str(": keepalive");
+    let mut whole = underclass::antigravity::UnwrapStream::default();
+    let mut expected = whole.push(body.as_bytes());
+    expected.extend(whole.finish());
+    let mut split = underclass::antigravity::UnwrapStream::default();
+    let mut actual = Vec::new();
+    feed_split(body.as_bytes(), &splits, |piece| actual.extend(split.push(piece)));
+    actual.extend(split.finish());
+    assert_eq!(actual, expected);
+    let text = String::from_utf8(actual).unwrap();
+    assert!(!text.contains("traceId"));
+    assert_eq!(text.matches("data: ").count(), texts.len());
+    assert!(text.ends_with(": keepalive"));
+}
+
+#[hegel::test]
+fn test_gemini_usage_independent_of_chunk_boundaries(tc: TestCase) {
+    let prompt: i64 = tc.draw(gs::integers::<i64>().min_value(0).max_value(1_000_000));
+    let candidates: i64 = tc.draw(gs::integers::<i64>().min_value(0).max_value(1_000_000));
+    let thoughts: i64 = tc.draw(gs::integers::<i64>().min_value(0).max_value(1_000_000));
+    let splits: Vec<usize> =
+        tc.draw(gs::vecs(gs::integers::<usize>().min_value(1).max_value(40)).max_size(30));
+    let body = format!(
+        "data: {{\"candidates\":[{{\"content\":{{\"parts\":[{{\"text\":\"a\"}}]}}}}],\"usageMetadata\":{{\"promptTokenCount\":1,\"candidatesTokenCount\":1}}}}\r\n\r\n\
+data: {{\"candidates\":[{{\"content\":{{\"parts\":[{{\"text\":\"b\"}}]}},\"finishReason\":\"STOP\"}}],\"usageMetadata\":{{\"promptTokenCount\":{prompt},\"candidatesTokenCount\":{candidates},\"thoughtsTokenCount\":{thoughts}}}}}\r\n\r\n"
+    );
+    let mut tap = UsageTap::new(true, UsageDialect::Gemini);
+    feed_split(body.as_bytes(), &splits, |piece| tap.feed(piece));
+    assert_eq!(
+        tap.counts(),
+        Some(TokenCounts {
+            input_tokens: prompt,
+            output_tokens: candidates + thoughts
+        })
+    );
+    let report = tap.report(StreamEnd::Eof);
+    assert_eq!(report.outcome.as_str(), "completed");
+    assert!(report.saw_output);
+}
+
+#[hegel::test]
+fn test_antigravity_cooldowns_only_for_exhausted_or_absent_models(tc: TestCase) {
+    let now: i64 = tc.draw(gs::integers::<i64>().min_value(0).max_value(1_000_000_000));
+    let absent_ms: i64 = tc.draw(gs::integers::<i64>().min_value(1).max_value(10_000_000));
+    let entries: Vec<(u8, Option<f64>, i64)> = tc.draw(
+        gs::vecs(gs::tuples3(
+            gs::integers::<u8>().max_value(6),
+            gs::optional(gs::sampled_from(vec![0.0, 0.25, 1.0])),
+            gs::integers::<i64>().min_value(-1_000_000).max_value(1_000_000),
+        ))
+        .max_size(8),
+    );
+    let catalog_ids: Vec<u8> = tc.draw(gs::vecs(gs::integers::<u8>().max_value(6)).max_size(8));
+    let mut seen = std::collections::HashSet::new();
+    let models: Vec<underclass::antigravity::ModelQuota> = entries
+        .into_iter()
+        .filter(|(id, _, _)| seen.insert(*id))
+        .map(|(id, remaining, offset)| underclass::antigravity::ModelQuota {
+            info: underclass::models::ModelInfo {
+                id: format!("gemini-{id}"),
+                name: String::new(),
+                context: 0,
+                input: 0,
+                output: 0,
+            },
+            remaining,
+            resets_at_ms: Some(now + offset),
+        })
+        .collect();
+    let catalog: Vec<String> = catalog_ids.iter().map(|id| format!("gemini-{id}")).collect();
+    let cooled =
+        underclass::antigravity::quota_cooldowns(&models, &catalog, now, absent_ms);
+    for (model, until) in &cooled {
+        assert!(*until > now);
+        match models.iter().find(|m| &m.info.id == model) {
+            Some(m) => {
+                assert_eq!(m.remaining, Some(0.0));
+                assert_eq!(m.resets_at_ms, Some(*until));
+            }
+            None => {
+                assert!(catalog.contains(model));
+                assert_eq!(*until, now + absent_ms);
+            }
+        }
+    }
+    for m in &models {
+        let exhausted = m.remaining == Some(0.0) && m.resets_at_ms.is_some_and(|r| r > now);
+        assert_eq!(exhausted, cooled.iter().any(|(id, _)| id == &m.info.id));
+    }
+}
+
+#[hegel::test]
+fn test_quota_reports_never_lift_a_refused_or_disabled_account(tc: TestCase) {
+    let mut built = build(2, 2);
+    let id = built.accounts[0].clone();
+    let disabled: bool = tc.draw(gs::booleans());
+    if disabled {
+        built.core.set_status(&id, AccountStatus::Disabled, 0);
+    } else {
+        built.core.report(&id, Outcome::AuthFailed);
+    }
+    let before = built.core.accounts[&id].account.status;
+    let untils: Vec<i64> =
+        tc.draw(gs::vecs(gs::integers::<i64>().min_value(0).max_value(1_000_000)).max_size(10));
+    for until_ms in untils {
+        assert_eq!(built.core.report(&id, Outcome::QuotaExhausted { until_ms }), None);
+        built.core.sweep(until_ms.saturating_add(1));
+        assert_eq!(built.core.accounts[&id].account.status, before);
+    }
+}
+
+#[hegel::test]
+fn test_refusal_generation_counts_every_refusal(tc: TestCase) {
+    let mut built = build(2, 2);
+    let id = built.accounts[0].clone();
+    let steps: Vec<u8> = tc.draw(gs::vecs(gs::integers::<u8>().max_value(3)).max_size(20));
+    let mut expected = 0u64;
+    for step in steps {
+        let before = built.core.refusal_generation(&id);
+        match step {
+            0 => {
+                built.core.report(&id, Outcome::AuthFailed);
+                expected += 1;
+            }
+            1 => {
+                built.core.set_status(&id, AccountStatus::AuthError, 0);
+                expected += 1;
+            }
+            2 => built.core.set_status(&id, AccountStatus::Healthy, 0),
+            _ => {
+                built.core.report(&id, Outcome::QuotaExhausted { until_ms: 10 });
+            }
+        }
+        assert!(built.core.refusal_generation(&id) >= before);
+        assert_eq!(built.core.refusal_generation(&id), expected);
+    }
+}
+
+#[hegel::test]
+fn test_refusals_count_even_for_an_account_the_pool_no_longer_holds(tc: TestCase) {
+    let mut built = build(2, 2);
+    let id = built.accounts[0].clone();
+    let before = built.core.refusal_generation(&id);
+    built.core.remove_account(&id);
+    let refusals: usize = tc.draw(gs::integers::<usize>().min_value(1).max_value(5));
+    for _ in 0..refusals {
+        built.core.report(&id, Outcome::AuthFailed);
+    }
+    assert_eq!(built.core.refusal_generation(&id), before + refusals as u64);
+}

@@ -223,6 +223,9 @@ pub async fn start_flow(
         )
         .await
         .map_err(|e| e.to_string()),
+        BackendId::Antigravity => crate::antigravity::start_flow(state.flows.clone(), None)
+            .await
+            .map_err(|e| e.to_string()),
         BackendId::OpenCode => {
             return (
                 StatusCode::BAD_REQUEST,
@@ -264,21 +267,62 @@ pub async fn submit_flow_code(
     Path(id): Path<String>,
     Json(body): Json<FlowCodeBody>,
 ) -> Response {
-    match crate::claude::submit_code(
-        state.client.clone(),
-        state.store.clone(),
-        state.flows.clone(),
-        &id,
-        &body.code,
-    )
-    .await
-    {
+    let backend = state.flows.get(&id).map(|flow| flow.backend);
+    let result = match backend {
+        Some(BackendId::Antigravity) => crate::antigravity::submit_code(&state, &id, &body.code)
+            .await
+            .map_err(|e| e.to_string()),
+        _ => crate::claude::submit_code(
+            state.client.clone(),
+            state.store.clone(),
+            state.flows.clone(),
+            &id,
+            &body.code,
+        )
+        .await
+        .map_err(|e| e.to_string()),
+    };
+    match result {
         Ok(account_id) => {
             Json(json!({ "account_id": account_id, "status": "authorized" })).into_response()
         }
         Err(e) => (
             StatusCode::BAD_GATEWAY,
-            Json(json!({ "error": "flow_failed", "message": e.to_string() })),
+            Json(json!({ "error": "flow_failed", "message": e })),
+        )
+            .into_response(),
+    }
+}
+
+/// Reads one Antigravity account's model list and quota now, for the admin UI's refresh button.
+pub async fn refresh_quota(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+    use crate::antigravity::RefreshError;
+    match crate::antigravity::refresh_quota(&state, &id).await {
+        Ok(models) => Json(json!({ "status": "refreshed", "models": models })).into_response(),
+        Err(RefreshError::TooSoon(ms)) => (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({ "error": "too_soon", "retry_after_ms": ms,
+                "message": format!("this account was read less than a minute ago; try again in {}s", (ms + 999) / 1000) })),
+        )
+            .into_response(),
+        Err(RefreshError::Paused) => (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "paused", "message": "the Antigravity breaker has tripped; restart the server after checking the log" })),
+        )
+            .into_response(),
+        Err(RefreshError::NotEligible) => (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "not_eligible", "message": "only healthy or cooling Antigravity accounts are read" })),
+        )
+            .into_response(),
+        Err(RefreshError::Refused) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": "refused", "message": "Google refused this account (403); it is out of the pool" })),
+        )
+            .into_response(),
+        Err(RefreshError::Failed(message)) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": "failed", "message": message })),
         )
             .into_response(),
     }
@@ -288,8 +332,12 @@ pub async fn delete_account(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> Response {
+    // Under the pool lock, which a re-login also holds while it checks and saves, so a delete
+    // can never land between that check and the save and be undone by it.
+    let mut pool = state.pool.lock().unwrap();
     state.store.delete_account(&id);
-    state.pool.lock().unwrap().remove_account(&id);
+    pool.remove_account(&id);
+    drop(pool);
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -355,6 +403,11 @@ pub async fn relogin_account(
         )
         .await
         .map_err(|e| e.to_string()),
+        BackendId::Antigravity => {
+            crate::antigravity::start_flow(state.flows.clone(), Some(id.clone()))
+                .await
+                .map_err(|e| e.to_string())
+        }
         BackendId::OpenCode => {
             return (
                 StatusCode::BAD_REQUEST,
@@ -686,6 +739,9 @@ pub async fn put_catalog(
     let Some(backend) = BackendId::parse(&backend) else {
         return (StatusCode::NOT_FOUND, "unknown backend").into_response();
     };
+    // The Antigravity catalog has other writers (model-list reads); share their lock.
+    let _catalog = (backend == BackendId::Antigravity)
+        .then(|| crate::antigravity::catalog_lock().lock().unwrap());
     state.store.set_catalog(backend, &body.models);
     let ids: Vec<String> = body.models.iter().map(|m| m.id.clone()).collect();
     state.pool.lock().unwrap().set_catalog(backend, ids);

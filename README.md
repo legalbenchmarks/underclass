@@ -1,6 +1,6 @@
 # underclass
 
-**A local proxy that pools multiple ChatGPT/Codex, GitHub Copilot, Claude Code, and OpenCode Go subscriptions behind one endpoint.**
+**A local proxy that pools multiple ChatGPT/Codex, GitHub Copilot, Claude Code, Google Antigravity, and OpenCode Go subscriptions behind one endpoint.**
 
 ```
                        ┌────────────────────────────────────┐
@@ -89,6 +89,34 @@ the monthly meter in the week cell's tooltip. To replace the key of an account (
 account's **Replace key** button (shown when OpenCode rejects the key) or `underclass add-key --replace <label-or-id>`. See
 [ADR 0028](docs/adr/0028-opencode-go-backend.md).
 
+### Adding a Google Antigravity account
+
+Google AI Pro / Ultra subscriptions are reached through Antigravity's sign-in. Set the
+Antigravity OAuth client secret first (`UNDERCLASS_ANTIGRAVITY_CLIENT_SECRET`, or
+`antigravity_client_secret` in the config file; it is public in the Antigravity app but not
+committed here). Then **Add account** → *Google Antigravity (AI Pro / Ultra)*, open the link, sign
+in, and paste the full address of the `http://localhost:51121/oauth-callback?...` page Google
+sends you to (the page does not load on a server; its address holds the code).
+
+Clients call the Gemini API shape at the root, with the proxy key as `x-goog-api-key`:
+
+```sh
+curl -N "http://127.0.0.1:8080/v1beta/models/gemini-4-neon-high:streamGenerateContent?alt=sse" \
+  -H "x-goog-api-key: $UNDERCLASS_PROXY_KEY" -H 'x-session-id: my-conversation' \
+  -d '{"contents":[{"role":"user","parts":[{"text":"hello"}]}]}'
+```
+
+Model ids carry the thinking level (`gemini-4-neon-low|medium|high|xhigh`). Each account's
+per-model quota shows in the tooltip of its **1 week** cell. It is read at sign-in and at
+startup only; the account row's **Refresh quota now** button reads it again on demand (at most
+once a minute per account; never for a refused account or when the breaker has tripped). **Google's terms forbid
+using consumer accounts through third-party tools and rotating accounts, and Google suspended
+pooled accounts in waves in November 2026.** The backend matches the Antigravity app's wire
+format and protects the pool (a refused account is final, two refusals stop the whole endpoint,
+only quota 429s rotate, two requests at a time per account, no quota polling, other agents'
+self-introductions removed from system prompts), but it cannot make pooling safe. See
+[ADR 0029](docs/adr/0029-antigravity-backend-gemini-surface.md).
+
 ## How routing works
 
 - **Sticky sessions.** Requests carrying `prompt_cache_key` / `promptCacheKey` (opencode sends the session ID when configured with `setCacheKey: true`) always land on the same subscription. Bindings live for 24h, survive restarts, and rebind preferentially within the same backend when an account cools.
@@ -118,10 +146,19 @@ Optional `~/.config/underclass/config.toml`:
 | `copilot_cooldown_secs` | `1800` | same, for Copilot |
 | `claude_cooldown_secs` | `1800` | same, for Claude Code accounts |
 | `opencode_cooldown_secs` | `1800` | same, for OpenCode Go keys (the usage poll then moves it to the meters' reset) |
+| `antigravity_cooldown_secs` | `1800` | per-model cooling after an Antigravity quota 429 without a reset time |
+| `antigravity_client_secret` | — | the Antigravity OAuth client secret (or `UNDERCLASS_ANTIGRAVITY_CLIENT_SECRET`) |
+| `antigravity_hub_version` | `2.35.2` | the Antigravity app version to present; an unknown version uses the newest known (version, build) pair |
+| `antigravity_max_inflight` | `2` | hard cap on requests in flight per Antigravity account |
+| `antigravity_min_interval_ms` | `1000` | minimum gap between request starts per Antigravity account |
+| `antigravity_max_wait_secs` | `600` | how long a request waits for its account under the cap before a 429 |
+| `antigravity_quota_poll_secs` | `0` | periodic model-list read; 0 reads it only at sign-in and startup |
+| `antigravity_identity_filter` | `true` | remove other agents' self-introductions from system prompts |
+| `antigravity_system_prefix` | — | text to prepend to every system instruction (off by default) |
 | `stats_retention_days` | `730` | how long usage rows, upstream events, and daily stats rollups are kept |
 | `inflight_cap` | `24` | requests in flight at which an account counts as full; new sessions and sticky overflow go to another account (ADR 0027) |
 
-Environment overrides: `UNDERCLASS_BIND`, `UNDERCLASS_PROXY_KEY`, `UNDERCLASS_UI_TOKEN`, `UNDERCLASS_MONITOR_SOCKET` (local socket path), `UNDERCLASS_STATS_RETENTION_DAYS`, `UNDERCLASS_INFLIGHT_CAP`. For testing against a mock upstream: `UNDERCLASS_CODEX_UPSTREAM`, `UNDERCLASS_COPILOT_UPSTREAM`, `UNDERCLASS_CLAUDE_UPSTREAM`, `UNDERCLASS_OPENCODE_UPSTREAM`, `UNDERCLASS_OPENCODE_USAGE_URL` (default to the real endpoints).
+Environment overrides: `UNDERCLASS_BIND`, `UNDERCLASS_PROXY_KEY`, `UNDERCLASS_UI_TOKEN`, `UNDERCLASS_MONITOR_SOCKET` (local socket path), `UNDERCLASS_STATS_RETENTION_DAYS`, `UNDERCLASS_INFLIGHT_CAP`. For testing against a mock upstream: `UNDERCLASS_CODEX_UPSTREAM`, `UNDERCLASS_COPILOT_UPSTREAM`, `UNDERCLASS_CLAUDE_UPSTREAM`, `UNDERCLASS_OPENCODE_UPSTREAM`, `UNDERCLASS_OPENCODE_USAGE_URL`, `UNDERCLASS_ANTIGRAVITY_UPSTREAM`, `UNDERCLASS_ANTIGRAVITY_TOKEN_URL` (default to the real endpoints).
 
 State (credentials, sticky bindings, model catalog, minted keys) lives in `~/.local/share/underclass/pool.db`. Delete it to start fresh.
 
