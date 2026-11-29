@@ -300,7 +300,15 @@ async fn async_serve(bind_override: Option<String>) -> Result<(), Box<dyn std::e
     refresh_opencode_catalogs_on_boot(&state).await;
     refresh_identities_on_boot(&state).await;
     // Before serving, so an account that lacks a model is already cooled for it.
-    poll_antigravity_quota(&state).await;
+    if tokio::time::timeout(
+        std::time::Duration::from_secs(90),
+        poll_antigravity_quota(&state),
+    )
+    .await
+    .is_err()
+    {
+        tracing::warn!("antigravity.boot_poll_timed_out");
+    }
     if cfg.antigravity_quota_poll_secs > 0 {
         let state = state.clone();
         let every = std::time::Duration::from_secs(cfg.antigravity_quota_poll_secs.max(60));
@@ -770,8 +778,9 @@ async fn poll_opencode_usage(state: &Arc<proxy::AppState>) {
 /// a disabled or refused one), read its
 /// model list and quota (a call that costs no model quota), store the view for the admin UI, add
 /// its models to the backend catalog, and cool each model the account has exhausted or does not
-/// list (`antigravity::quota_cooldowns`) on that account only. A failed poll MUST change nothing:
-/// only a proxied request can mark the account rejected (ADR 0018).
+/// list (`antigravity::quota_cooldowns`) on that account only. A 403 MUST refuse the account and
+/// count toward the breaker; every other failure (including a timeout of `CONTROL_TIMEOUT`) MUST
+/// change nothing.
 async fn poll_antigravity_quota(state: &Arc<proxy::AppState>) {
     let accounts: Vec<models::Account> = state
         .store
@@ -801,7 +810,48 @@ async fn poll_antigravity_quota(state: &Arc<proxy::AppState>) {
             }
         };
         let project = antigravity::account_project(&account);
-        match antigravity::fetch_available_models(&state.client, &token, &project).await {
+        let client = state
+            .backends
+            .get(&models::BackendId::Antigravity)
+            .and_then(|backend| backend.http_client(&account))
+            .unwrap_or_else(antigravity::hub_control_client);
+        let fetched = tokio::time::timeout(
+            antigravity::CONTROL_TIMEOUT,
+            antigravity::fetch_available_models(&client, &token, &project),
+        )
+        .await;
+        let Ok(fetched) = fetched else {
+            logging::log_account_state(
+                &account.id,
+                Some(&account.label),
+                "quota_poll_failed",
+                "model list timed out",
+            );
+            continue;
+        };
+        match fetched {
+            Err(antigravity::AuthError::Status(403)) => {
+                // A refusal of the model list is a refusal of the account: quarantine it and
+                // count it toward the breaker, as a refused request would.
+                if let Some(backend) = state.backends.get(&models::BackendId::Antigravity) {
+                    let now = models::now_ms();
+                    if let Some(outcome) = backend.stream_failure_outcome("permission_denied", now) {
+                        backend.account_refused(&account.id);
+                        let mut pool = state.pool.lock().unwrap();
+                        if let Some(status) = pool.report(&account.id, outcome) {
+                            let reset_at =
+                                pool.account(&account.id).map(|a| a.reset_at).unwrap_or(0);
+                            state.store.update_account_status(&account.id, status, reset_at);
+                        }
+                    }
+                }
+                logging::log_account_state(
+                    &account.id,
+                    Some(&account.label),
+                    "auth_error",
+                    "Google refused the model list (403)",
+                );
+            }
             Ok(models) => {
                 state.observations.lock().unwrap().insert(
                     account.id.clone(),
@@ -977,11 +1027,18 @@ async fn refresh_identities_on_boot(state: &Arc<proxy::AppState>) {
                 }
             }
             models::BackendId::Antigravity => {
+                // A refused or disabled account gets no further calls.
+                if !matches!(
+                    account.status,
+                    models::AccountStatus::Healthy | models::AccountStatus::Cooling
+                ) {
+                    continue;
+                }
                 let token = match state.tokens.access_token(&account).await {
                     Ok(token) => token,
                     Err(_) => continue,
                 };
-                antigravity::fetch_email(&state.client, &token)
+                antigravity::fetch_email(&antigravity::hub_control_client(), &token)
                     .await
                     .ok()
                     .flatten()

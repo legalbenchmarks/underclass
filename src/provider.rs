@@ -138,6 +138,12 @@ pub trait Backend: Send + Sync {
         None
     }
 
+    /// Whether a 2xx stream that fails with a capacity code before any output is retried on
+    /// another account (ADR 0022). Backends whose upstream penalizes rotation return false.
+    fn replay_on_overload(&self) -> bool {
+        true
+    }
+
     /// The HTTP client for this account's upstream requests; `None` (the default) uses the
     /// proxy's shared client.
     fn http_client(&self, _account: &Account) -> Option<reqwest::Client> {

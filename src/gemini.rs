@@ -38,6 +38,16 @@ pub fn is_stream_target(target: &str) -> bool {
     split_model_action(target).is_some_and(|(_, action)| action == "streamGenerateContent")
 }
 
+/// @cc [owner:ghuntley,label:proxy] gemini-actions-allowed
+/// The Gemini surface MUST serve only `generateContent` and `streamGenerateContent`; any other
+/// action (a control-plane method name among them) MUST be refused with 404 before selection, so
+/// no route can reach a backend's private methods with a pooled credential.
+pub fn action_allowed(path: &str) -> bool {
+    split_model_action(path).is_some_and(|(_, action)| {
+        action == "generateContent" || action == "streamGenerateContent"
+    })
+}
+
 /// @cc [owner:ghuntley,label:proxy] gemini-models-only
 /// The Gemini surface MUST serve only `gemini-` models: any other model (a Claude or GPT id that
 /// a Gemini-routed backend's upstream also offers) MUST be refused with 404 before selection, so
@@ -109,6 +119,11 @@ mod tests {
         assert_eq!(split_model_action("/v1beta/models/gemini-4-neon"), None);
         assert_eq!(split_model_action("/v1beta/models/:generateContent"), None);
         assert_eq!(model_from_path("/v1beta/models/Gemini-4-Neon:x"), "gemini-4-neon");
+        assert!(action_allowed("/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse"));
+        assert!(action_allowed("/v1beta/models/gemini-4-neon:generateContent"));
+        assert!(!action_allowed("/v1beta/models/gemini-4-neon:onboardUser"));
+        assert!(!action_allowed("/v1beta/models/gemini-4-neon:countTokens"));
+        assert!(!action_allowed("/v1beta/models/gemini-4-neon"));
     }
 
     #[test]

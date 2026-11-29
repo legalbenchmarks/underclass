@@ -152,8 +152,9 @@ fn hub_version() -> String {
     hub_release(&configured_version()).0.to_string()
 }
 
-/// An HTTP/1.1-only client with a small idle pool, as the Hub connects: one per account for
-/// generation, and one shared for sign-in and control calls.
+/// An HTTP/1.1-only client with a small idle pool, as the Hub connects. Each account gets its
+/// own for generation (no overall timeout: a stream may run long), so no connection ever
+/// carries two Google identities.
 pub fn hub_client() -> Client {
     Client::builder()
         .http1_only()
@@ -163,9 +164,26 @@ pub fn hub_client() -> Client {
         .unwrap_or_default()
 }
 
-fn control_client() -> &'static Client {
-    static CONTROL: OnceLock<Client> = OnceLock::new();
-    CONTROL.get_or_init(hub_client)
+/// How long one control call (sign-in, project, model list) may take before it fails.
+pub const CONTROL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// A client for one account's control calls: like `hub_client`, with an overall timeout so a
+/// stalled Google endpoint cannot hold up a sign-in or the server's startup.
+pub fn hub_control_client() -> Client {
+    Client::builder()
+        .http1_only()
+        .pool_max_idle_per_host(2)
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(CONTROL_TIMEOUT)
+        .build()
+        .unwrap_or_default()
+}
+
+/// The OAuth token endpoint client, shared: token exchange and refresh go to Google's OAuth
+/// host, not to Cloud Code.
+fn oauth_client() -> &'static Client {
+    static OAUTH: OnceLock<Client> = OnceLock::new();
+    OAUTH.get_or_init(hub_control_client)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -227,7 +245,7 @@ async fn token_request(
     secrets: &[&str],
 ) -> Result<TokenResponse, AuthError> {
     let _ = client;
-    let resp = control_client()
+    let resp = oauth_client()
         .post(token_url())
         .form(form)
         .send()
@@ -285,8 +303,7 @@ pub async fn refresh(client: &Client, refresh_token: &str) -> Result<TokenRespon
 
 /// The signed-in Google account's address, used as the account label.
 pub async fn fetch_email(client: &Client, token: &str) -> Result<Option<String>, AuthError> {
-    let _ = client;
-    let resp = control_client()
+    let resp = client
         .get(USERINFO_URL)
         .bearer_auth(token)
         .header(http::header::USER_AGENT, current_user_agent())
@@ -314,8 +331,7 @@ async fn post_internal(
     user_agent: &str,
     extra: &[(&str, &str)],
 ) -> Result<Value, AuthError> {
-    let _ = client;
-    let mut request = control_client()
+    let mut request = client
         .post(format!("{}/v1internal:{method}", api_base()))
         .bearer_auth(token)
         .header(http::header::USER_AGENT, user_agent)
@@ -640,6 +656,9 @@ pub async fn submit_code(
             "state mismatch: paste the whole address of the page you were sent to".into(),
         ));
     }
+    let _ = client;
+    // One client for this account's control calls, so no connection carries two identities.
+    let client = hub_control_client();
     let tokens = exchange(&client, &code, &oauth.verifier).await?;
     let Some(refresh_token) = tokens.refresh_token.clone() else {
         return Err(AuthError::Failed(
@@ -690,10 +709,19 @@ once with it, then sign in again"
             account
         }
     };
+    let models =
+        match fetch_available_models(&client, &tokens.access_token, &account_project(&account))
+            .await
+        {
+            Err(AuthError::Status(status @ (401 | 403))) => {
+                return Err(AuthError::Failed(format!(
+                    "Google refused this account's model list ({status}); it is not added"
+                )));
+            }
+            other => other.ok(),
+        };
     store.upsert_account(&account);
-    if let Ok(models) =
-        fetch_available_models(&client, &tokens.access_token, &account_project(&account)).await
-    {
+    if let Some(models) = models {
         merge_catalog(&store, &models);
     }
     flows.set_state(
@@ -903,13 +931,25 @@ const REQUEST_ORDER: &[&str] = &[
 pub fn wrap_request(client_body: &Value, input: &EnvelopeInput<'_>) -> (Value, usize) {
     let mut request = client_body.as_object().cloned().unwrap_or_default();
     request.remove("model");
-    request.remove("safetySettings");
-    request.remove("sessionId");
+    for key in ["safetySettings", "safety_settings", "sessionId", "session_id"] {
+        request.remove(key);
+    }
+    if let Some(Value::Object(snake)) = request.remove("generation_config") {
+        let config = request
+            .entry("generationConfig")
+            .or_insert_with(|| Value::Object(Map::new()));
+        if let Some(config) = config.as_object_mut() {
+            for (key, value) in snake {
+                config.entry(key).or_insert(value);
+            }
+        }
+    }
     if let Some(config) = request
         .get_mut("generationConfig")
         .and_then(Value::as_object_mut)
     {
         config.remove("maxOutputTokens");
+        config.remove("max_output_tokens");
     }
     let removed = if input.identity_filter {
         filter_system(&mut request)
@@ -1028,10 +1068,16 @@ pub fn unwrap_data(payload: &[u8]) -> Vec<u8> {
     }
 }
 
+/// The longest SSE line or whole body a transform buffers. Past it the transform stops
+/// rewriting and passes the bytes through, so a runaway upstream line cannot exhaust memory.
+pub const MAX_TRANSFORM_BUFFER: usize = 16 * 1024 * 1024;
+
 /// Unwraps each `data:` line of a Cloud Code SSE stream, keeping every other byte as it came.
 #[derive(Default)]
 pub struct UnwrapStream {
     line: Vec<u8>,
+    /// The current line outgrew `MAX_TRANSFORM_BUFFER` and is passed through to its end.
+    passthrough: bool,
 }
 
 impl UnwrapStream {
@@ -1060,13 +1106,27 @@ impl UnwrapStream {
 }
 
 impl BodyTransform for UnwrapStream {
+    /// @cc [owner:ghuntley,label:proxy] antigravity-unwrap-bounded
+    /// `UnwrapStream` MUST buffer at most `MAX_TRANSFORM_BUFFER` bytes of one line; a longer line
+    /// MUST be passed through unmodified up to and including its newline, after which rewriting
+    /// resumes, and no byte may be dropped or reordered.
     fn push(&mut self, chunk: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
         for &byte in chunk {
+            if self.passthrough {
+                out.push(byte);
+                if byte == b'\n' {
+                    self.passthrough = false;
+                }
+                continue;
+            }
             self.line.push(byte);
             if byte == b'\n' {
                 let line = std::mem::take(&mut self.line);
                 Self::rewrite_line(&line, &mut out);
+            } else if self.line.len() >= MAX_TRANSFORM_BUFFER {
+                out.append(&mut self.line);
+                self.passthrough = true;
             }
         }
         out
@@ -1086,15 +1146,27 @@ impl BodyTransform for UnwrapStream {
 #[derive(Default)]
 pub struct UnwrapBody {
     body: Vec<u8>,
+    /// The body outgrew `MAX_TRANSFORM_BUFFER` and is passed through unmodified.
+    passthrough: bool,
 }
 
 impl BodyTransform for UnwrapBody {
     fn push(&mut self, chunk: &[u8]) -> Vec<u8> {
+        if self.passthrough {
+            return chunk.to_vec();
+        }
         self.body.extend_from_slice(chunk);
+        if self.body.len() > MAX_TRANSFORM_BUFFER {
+            self.passthrough = true;
+            return std::mem::take(&mut self.body);
+        }
         Vec::new()
     }
 
     fn finish(&mut self) -> Vec<u8> {
+        if self.passthrough {
+            return Vec::new();
+        }
         unwrap_data(&std::mem::take(&mut self.body))
     }
 }
@@ -1282,7 +1354,10 @@ impl Backend for AntigravityBackend {
         format!("{}/v1internal:{action}{query}", api_base())
     }
 
-    /// Antigravity content requests carry the bearer token and the Hub's user agent only.
+    /// @cc [owner:ghuntley,label:proxy] antigravity-headers
+    /// Antigravity content requests MUST carry exactly `Content-Type`, `Authorization` (the
+    /// account's bearer token) and the Hub user agent, besides the transport's own headers
+    /// (`Host`, and reqwest's generic `Accept: */*`); the proxy's synthetic `Accept` is removed.
     fn inject_headers(
         &self,
         _account: &Account,
@@ -1298,6 +1373,8 @@ impl Backend for AntigravityBackend {
         if let Ok(value) = http::HeaderValue::from_str(&current_user_agent()) {
             headers.insert(http::header::USER_AGENT, value);
         }
+        // The Hub sends Content-Type, Authorization, User-Agent and Host only.
+        headers.remove(http::header::ACCEPT);
     }
 
     fn prepare_body_for(&self, body: &mut Value, context: &BodyContext<'_>) {
@@ -1330,6 +1407,10 @@ impl Backend for AntigravityBackend {
             tracing::info!(removed, "antigravity.identity_lines_removed");
         }
         *body = wrapped;
+    }
+
+    fn replay_on_overload(&self) -> bool {
+        false
     }
 
     fn http_client(&self, account: &Account) -> Option<Client> {
@@ -1601,6 +1682,11 @@ mod tests {
         assert_eq!(request["generationConfig"], json!({"temperature": 0.2}));
         assert!(request.get("safetySettings").is_none());
         assert!(request.get("model").is_none());
+        let snake = json!({"contents": [], "generation_config": {"max_output_tokens": 5, "topK": 3}, "safety_settings": []});
+        let (snake, _) = wrap_request(&snake, &input(&session, true, None));
+        assert_eq!(snake["request"]["generationConfig"], json!({"topK": 3}));
+        assert!(snake["request"].get("generation_config").is_none());
+        assert!(snake["request"].get("safety_settings").is_none());
         let labels = &request["labels"];
         assert_eq!(labels["cascade_id"], session.cascade.as_str());
         assert_eq!(labels["root_cascade_id"], session.cascade.as_str());
@@ -1669,6 +1755,25 @@ mod tests {
             out.extend(t.finish());
             assert_eq!(out, expected, "split at {split}");
         }
+    }
+
+    #[test]
+    fn oversized_lines_pass_through_unchanged() {
+        let mut t = UnwrapStream::default();
+        let long = vec![b'x'; MAX_TRANSFORM_BUFFER + 10];
+        let mut out = t.push(b"data: ");
+        out.extend(t.push(&long));
+        out.extend(t.push(b"\ndata: {\"response\": {\"a\": 1}}\n"));
+        out.extend(t.finish());
+        let mut expected = b"data: ".to_vec();
+        expected.extend(&long);
+        expected.extend(b"\ndata: {\"a\":1}\n");
+        assert_eq!(out, expected);
+        let mut body = UnwrapBody::default();
+        let mut whole = body.push(&long);
+        whole.extend(body.push(b"tail"));
+        whole.extend(body.finish());
+        assert_eq!(whole.len(), long.len() + 4);
     }
 
     #[test]

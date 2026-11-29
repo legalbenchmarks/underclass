@@ -78,6 +78,34 @@ pub fn gemini_counts(value: &Value) -> Option<TokenCounts> {
     })
 }
 
+/// @cc [owner:ghuntley,label:accounting] gemini-terminal
+/// `gemini_terminal` MUST read a Gemini response chunk or body: a `promptFeedback.blockReason`
+/// is a failure `blocked_<reason>`; a candidate `finishReason` of `STOP` is completed,
+/// `MAX_TOKENS` incomplete (`max_tokens`), and any other set reason a failure carrying it,
+/// lowercased; with neither it returns None. Streamed and whole bodies MUST read the same way.
+pub fn gemini_terminal(value: &Value) -> Option<(StreamOutcome, Option<String>)> {
+    if let Some(reason) = value
+        .get("promptFeedback")
+        .and_then(|f| f.get("blockReason"))
+        .and_then(Value::as_str)
+        .filter(|r| *r != "BLOCK_REASON_UNSPECIFIED")
+    {
+        return Some((
+            StreamOutcome::Failed,
+            sanitize_code(&format!("blocked_{}", reason.to_ascii_lowercase())),
+        ));
+    }
+    let candidates = value.get("candidates").and_then(Value::as_array)?;
+    candidates.iter().find_map(|candidate| {
+        match candidate.get("finishReason").and_then(Value::as_str) {
+            None | Some("FINISH_REASON_UNSPECIFIED") => None,
+            Some("STOP") => Some((StreamOutcome::Completed, None)),
+            Some("MAX_TOKENS") => Some((StreamOutcome::Incomplete, Some("max_tokens".into()))),
+            Some(other) => Some((StreamOutcome::Failed, sanitize_code(&other.to_ascii_lowercase()))),
+        }
+    })
+}
+
 /// The sanitized code of a Gemini (Google RPC) error object. Google reports a numeric `code` and
 /// a `status` name; an unavailable model is reported as an overload, so the pool fails over.
 pub fn gemini_error_code(error: &Value) -> Option<String> {
@@ -520,17 +548,9 @@ impl UsageTap {
             {
                 self.saw_output = true;
             }
-            match candidate.get("finishReason").and_then(Value::as_str) {
-                None | Some("FINISH_REASON_UNSPECIFIED") => {}
-                Some("STOP") => self.set_terminal(StreamOutcome::Completed, None),
-                Some("MAX_TOKENS") => {
-                    self.set_terminal(StreamOutcome::Incomplete, Some("max_tokens".into()))
-                }
-                Some(other) => {
-                    let code = sanitize_code(&other.to_ascii_lowercase());
-                    self.set_terminal(StreamOutcome::Failed, code);
-                }
-            }
+        }
+        if let Some((outcome, code)) = gemini_terminal(&value) {
+            self.set_terminal(outcome, code);
         }
     }
 
@@ -552,11 +572,17 @@ impl UsageTap {
         } else {
             match end {
                 StreamEnd::Eof if !self.stream => {
-                    let error = (!self.overflow)
+                    let body = (!self.overflow)
                         .then(|| serde_json::from_slice::<Value>(&self.buffer).ok())
-                        .flatten()
+                        .flatten();
+                    let error = body
+                        .as_ref()
                         .and_then(|v| v.get("error").filter(|e| !e.is_null()).cloned());
+                    let gemini = (self.dialect == UsageDialect::Gemini && error.is_none())
+                        .then(|| body.as_ref().and_then(gemini_terminal))
+                        .flatten();
                     match error {
+                        None if gemini.is_some() => gemini.unwrap_or((StreamOutcome::Completed, None)),
                         Some(error) if self.dialect == UsageDialect::Gemini => {
                             (StreamOutcome::Failed, gemini_error_code(&error))
                         }
@@ -654,6 +680,31 @@ impl UsageTap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gemini_blocks_and_finish_reasons_read_the_same_in_both_modes() {
+        let blocked = br#"{"promptFeedback": {"blockReason": "SAFETY"}}"#;
+        let mut stream = UsageTap::new(true, UsageDialect::Gemini);
+        stream.feed(b"data: ");
+        stream.feed(blocked);
+        stream.feed(b"\n\n");
+        let streamed = stream.report(StreamEnd::Eof);
+        let mut body = UsageTap::new(false, UsageDialect::Gemini);
+        body.feed(blocked);
+        let whole = body.report(StreamEnd::Eof);
+        assert_eq!(streamed.outcome, StreamOutcome::Failed);
+        assert_eq!(streamed.error_code.as_deref(), Some("blocked_safety"));
+        assert_eq!(whole.outcome, streamed.outcome);
+        assert_eq!(whole.error_code, streamed.error_code);
+        let mut safety = UsageTap::new(false, UsageDialect::Gemini);
+        safety.feed(br#"{"candidates": [{"finishReason": "SAFETY"}]}"#);
+        let report = safety.report(StreamEnd::Eof);
+        assert_eq!(report.outcome, StreamOutcome::Failed);
+        assert_eq!(report.error_code.as_deref(), Some("safety"));
+        let mut ok = UsageTap::new(false, UsageDialect::Gemini);
+        ok.feed(br#"{"candidates": [{"content": {"parts": [{"text": "x"}]}, "finishReason": "STOP"}]}"#);
+        assert_eq!(ok.report(StreamEnd::Eof).outcome, StreamOutcome::Completed);
+    }
 
     #[test]
     fn gemini_in_band_errors_are_classified() {

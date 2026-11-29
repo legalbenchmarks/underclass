@@ -65,8 +65,16 @@ Pooling these accounts is the operator's decision and risk; this backend cannot 
   - Only a quota, credits or rate-limit 429 (with a reason or delay) cools the model on that
     account and fails over. A bare 429, a 5xx and every other refusal go back to the client as
     they came, so a flagged request is never rotated across the pool.
-  - Per-account admission (`Backend::admission`): at most 2 requests in flight and 1 second
-    between starts; a request over the limit waits up to 10 minutes. Configurable.
+  - Per-account admission (`Backend::admission`): at most 2 requests in flight, and 1 second
+    between upstream sends (reserved at send time); a request over the limit waits up to 10
+    minutes and moves on if the account is refused, cooling for the model or the breaker trips
+    meanwhile. Configurable.
+  - No overload replay: a capacity failure inside a 200 stream reaches the client instead of
+    moving to another account. A refusal anywhere in a 200 body (early, after output, or in a
+    whole JSON body) refuses the account. A 403 on the model list refuses it too.
+  - Only `generateContent` and `streamGenerateContent` are served; control-plane method names on
+    the route are refused before selection. Control calls run on each account's own client with a
+    30-second timeout, and the startup model-list read is bounded to 90 seconds.
   - No periodic quota probes by default (`antigravity_quota_poll_secs = 0`).
   - Other agents' self-introductions (`You are Claude Code…`, `You are opencode…`, Pi's) are
     removed from the system instruction (`antigravity_identity_filter`, default on). underclass
@@ -91,6 +99,10 @@ Pooling these accounts is the operator's decision and risk; this backend cannot 
 - Thought signatures pass through. After a failover to another account the next turn carries a
   signature from the first account; whether Google accepts it is not tested.
 - Per-model cooling is in memory: a restart forgets it, and the next 404 or 429 sets it again.
+- Tool-result turns keep the client's role (`user`); CLIProxyAPI's tests do not show the Hub
+  rewriting it, and a live tool round trip with `user` worked.
+- reqwest sends `Accept: */*` on every request and cannot be told not to; the proxy's own
+  `Accept` is removed for this backend.
 - Not built: a per-account outbound proxy (1 to 2 accounts per IP is the operators' advice), the
   Hub manifest version fetch, and an alias from `gemini-4-neon` to a thinking level.
 - The account risk stands. A tripped breaker or a `TOS_VIOLATION` in the log means stop and
