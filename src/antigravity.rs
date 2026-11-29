@@ -842,17 +842,39 @@ pub async fn start_flow(
 }
 
 /// Completes the flow with the redirect address (or code) the user pasted back.
+/// Counts a sign-in refusal toward the breaker and quarantines the account being signed in
+/// again, if any (`refuse_account` counts it then).
+fn refuse_during_sign_in(
+    state: &crate::proxy::AppState,
+    backend: &dyn Backend,
+    flow: &crate::flows::Flow,
+) {
+    match flow
+        .replace_account
+        .as_deref()
+        .and_then(|id| state.store.get_account(id))
+    {
+        Some(existing) => refuse_account(state, backend, &existing),
+        None => {
+            let _ = backend.stream_failure_outcome("permission_denied", now_ms());
+        }
+    }
+}
+
 /// @cc [owner:ghuntley,label:auth] antigravity-sign-in-validated
 /// `submit_code` MUST save an account, and report the flow authorized, only after the account's
 /// model list was read successfully, and only while the breaker admits requests. Any failure of
-/// that read MUST reject the sign-in without saving the new credentials; a 401 or 403 MUST also
-/// count toward the breaker and mark the account being signed in again (if any) refused. The
-/// models read MUST be published through `publish_models`.
+/// that read, or of the project calls before it, MUST reject the sign-in without saving the new
+/// credentials; a 401 or 403 from any of them MUST also count toward the breaker and mark the
+/// account being signed in again (if any) refused. Right before saving it MUST check the breaker
+/// again and refuse to overwrite an account that was refused after the sign-in began. The models
+/// read MUST be published through `publish_models`.
 pub async fn submit_code(
     state: &crate::proxy::AppState,
     flow_id: &str,
     pasted: &str,
 ) -> Result<String, AuthError> {
+    let started = now_ms();
     let store = state.store.clone();
     let flows = state.flows.clone();
     let Some(backend) = state.backends.get(&BackendId::Antigravity).cloned() else {
@@ -861,7 +883,7 @@ pub async fn submit_code(
     let Some(flow) = flows.get(flow_id) else {
         return Err(AuthError::Failed("unknown flow".into()));
     };
-    let Some(oauth) = flow.oauth else {
+    let Some(oauth) = flow.oauth.clone() else {
         return Err(AuthError::Failed("flow is not awaiting a code".into()));
     };
     let (code, returned_state) = crate::claude::split_pasted_code(pasted);
@@ -894,7 +916,16 @@ pub async fn submit_code(
         .ok()
         .flatten()
         .unwrap_or_else(|| "antigravity".into());
-    let assist = resolve_project(&client, &tokens.access_token).await?;
+    let assist = match resolve_project(&client, &tokens.access_token).await {
+        Ok(assist) => assist,
+        Err(AuthError::Status(status @ (401 | 403))) => {
+            refuse_during_sign_in(state, &*backend, &flow);
+            return Err(AuthError::Failed(format!(
+                "Google refused this account's project ({status}); nothing was saved"
+            )));
+        }
+        Err(e) => return Err(e),
+    };
     if assist.project.is_none() {
         return Err(AuthError::Failed(
             "Google did not provision an Antigravity project for this account; open Antigravity \
@@ -942,18 +973,7 @@ once with it, then sign in again"
     {
         Ok(models) => models,
         Err(AuthError::Status(status @ (401 | 403))) => {
-            // `refuse_account` counts the refusal toward the breaker; without an account to
-            // quarantine, count it here.
-            match flow
-                .replace_account
-                .as_deref()
-                .and_then(|id| store.get_account(id))
-            {
-                Some(existing) => refuse_account(state, &*backend, &existing),
-                None => {
-                    let _ = backend.stream_failure_outcome("permission_denied", now_ms());
-                }
-            }
+            refuse_during_sign_in(state, &*backend, &flow);
             return Err(AuthError::Failed(format!(
                 "Google refused this account's model list ({status}); nothing was saved"
             )));
@@ -964,6 +984,22 @@ once with it, then sign in again"
             )));
         }
     };
+    // Commit only if nothing refused the account, or tripped the breaker, while this sign-in
+    // ran: a re-login must not overwrite a newer refusal with its healthy snapshot.
+    if !backend.accepts_client(&HeaderMap::new(), &Value::Null) {
+        return Err(AuthError::Failed("the Antigravity breaker has tripped; nothing was saved".into()));
+    }
+    if let Some(current) = flow
+        .replace_account
+        .as_deref()
+        .and_then(|id| store.get_account(id))
+        && current.status == AccountStatus::AuthError
+        && current.updated_at >= started
+    {
+        return Err(AuthError::Failed(
+            "Google refused this account while it was signing in; nothing was saved".into(),
+        ));
+    }
     store.upsert_account(&account);
     publish_models(state, &account, &models);
     flows.set_state(

@@ -1444,3 +1444,23 @@ fn test_antigravity_cooldowns_only_for_exhausted_or_absent_models(tc: TestCase) 
         assert_eq!(exhausted, cooled.iter().any(|(id, _)| id == &m.info.id));
     }
 }
+
+#[hegel::test]
+fn test_quota_reports_never_lift_a_refused_or_disabled_account(tc: TestCase) {
+    let mut built = build(2, 2);
+    let id = built.accounts[0].clone();
+    let disabled: bool = tc.draw(gs::booleans());
+    if disabled {
+        built.core.set_status(&id, AccountStatus::Disabled, 0);
+    } else {
+        built.core.report(&id, Outcome::AuthFailed);
+    }
+    let before = built.core.accounts[&id].account.status;
+    let untils: Vec<i64> =
+        tc.draw(gs::vecs(gs::integers::<i64>().min_value(0).max_value(1_000_000)).max_size(10));
+    for until_ms in untils {
+        assert_eq!(built.core.report(&id, Outcome::QuotaExhausted { until_ms }), None);
+        built.core.sweep(until_ms.saturating_add(1));
+        assert_eq!(built.core.accounts[&id].account.status, before);
+    }
+}

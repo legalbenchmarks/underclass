@@ -466,10 +466,17 @@ impl PoolCore {
     /// `report` MUST transition the account to `Cooling { reset_at = until_ms }` on
     /// `Outcome::QuotaExhausted` and to `AuthError` on `Outcome::AuthFailed`, and MUST NOT change
     /// the account's status on `Outcome::Ok`, `Outcome::Transient`, or a model-scoped quota
-    /// rejection.
+    /// rejection. A `QuotaExhausted` MUST NOT move an `AuthError` or `Disabled` account: a
+    /// refused or disabled account leaves that state only through the operator (enable,
+    /// re-login), never through a late report of another request.
     pub fn report(&mut self, account_id: &str, outcome: Outcome) -> Option<AccountStatus> {
         let state = self.accounts.get_mut(account_id)?;
+        let locked = matches!(
+            state.account.status,
+            AccountStatus::AuthError | AccountStatus::Disabled
+        );
         let new_status = match outcome {
+            Outcome::QuotaExhausted { .. } if locked => None,
             Outcome::QuotaExhausted { until_ms } => Some((AccountStatus::Cooling, until_ms)),
             Outcome::AuthFailed => Some((AccountStatus::AuthError, 0)),
             Outcome::Transient | Outcome::Ok | Outcome::ModelQuotaExhausted { .. } => None,
