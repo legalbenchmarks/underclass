@@ -866,15 +866,15 @@ fn refuse_during_sign_in(
 /// model list was read successfully, and only while the breaker admits requests. Any failure of
 /// that read, or of the project calls before it, MUST reject the sign-in without saving the new
 /// credentials; a 401 or 403 from any of them MUST also count toward the breaker and mark the
-/// account being signed in again (if any) refused. Right before saving it MUST check the breaker
-/// again and refuse to overwrite an account that was refused after the sign-in began. The models
+/// account being signed in again (if any) refused. It MUST save under the pool lock, after
+/// checking the breaker again and that the account's refusal generation is unchanged since the
+/// sign-in began, so a refusal that arrived meanwhile is never overwritten. The models
 /// read MUST be published through `publish_models`.
 pub async fn submit_code(
     state: &crate::proxy::AppState,
     flow_id: &str,
     pasted: &str,
 ) -> Result<String, AuthError> {
-    let started = now_ms();
     let store = state.store.clone();
     let flows = state.flows.clone();
     let Some(backend) = state.backends.get(&BackendId::Antigravity).cloned() else {
@@ -902,6 +902,12 @@ pub async fn submit_code(
             "the Antigravity breaker has tripped; check the log and restart before signing in".into(),
         ));
     }
+    // The refusal version of the account being signed in again, read before any call: a refusal
+    // that arrives while this sign-in runs raises it, and the commit below then refuses to save.
+    let refusals_at_start = flow
+        .replace_account
+        .as_deref()
+        .map(|id| state.pool.lock().unwrap().refusal_generation(id));
     // One client for this account's control calls, so no connection carries two identities.
     let client = hub_control_client();
     let tokens = exchange(&client, &code, &oauth.verifier).await?;
@@ -984,23 +990,27 @@ once with it, then sign in again"
             )));
         }
     };
-    // Commit only if nothing refused the account, or tripped the breaker, while this sign-in
-    // ran: a re-login must not overwrite a newer refusal with its healthy snapshot.
-    if !backend.accepts_client(&HeaderMap::new(), &Value::Null) {
-        return Err(AuthError::Failed("the Antigravity breaker has tripped; nothing was saved".into()));
-    }
-    if let Some(current) = flow
-        .replace_account
-        .as_deref()
-        .and_then(|id| store.get_account(id))
-        && current.status == AccountStatus::AuthError
-        && current.updated_at >= started
+    // Commit under the pool lock, which every refusal also holds while it persists: check the
+    // breaker and the refusal version, then save, with no refusal able to land in between.
     {
-        return Err(AuthError::Failed(
-            "Google refused this account while it was signing in; nothing was saved".into(),
-        ));
+        let mut pool = state.pool.lock().unwrap();
+        if !backend.accepts_client(&HeaderMap::new(), &Value::Null) {
+            return Err(AuthError::Failed(
+                "the Antigravity breaker has tripped; nothing was saved".into(),
+            ));
+        }
+        if let (Some(id), Some(at_start)) = (flow.replace_account.as_deref(), refusals_at_start)
+            && pool.refusal_generation(id) != at_start
+        {
+            return Err(AuthError::Failed(
+                "Google refused this account while it was signing in; nothing was saved".into(),
+            ));
+        }
+        store.upsert_account(&account);
+        if pool.account(&account.id).is_some() {
+            pool.sync_account(account.clone());
+        }
     }
-    store.upsert_account(&account);
     publish_models(state, &account, &models);
     flows.set_state(
         flow_id,

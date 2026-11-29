@@ -1157,19 +1157,22 @@ async fn attempt_account(
         if matches!(outcome, Outcome::AuthFailed) || status == StatusCode::UNAUTHORIZED {
             backend.account_refused(&selection.account_id);
         }
-        if let Some(new_status) = {
+        // The transition and its persistence happen under one pool lock, so a concurrent
+        // refusal can never be overwritten by this attempt's older result.
+        if let Some(_changed) = {
             let mut pool = state.pool.lock().unwrap();
-            pool.report(&selection.account_id, outcome.clone())
-        } {
-            let reset_at = {
-                let pool = state.pool.lock().unwrap();
-                pool.account(&selection.account_id)
+            let change = pool.report(&selection.account_id, outcome.clone());
+            if let Some(new_status) = change {
+                let reset_at = pool
+                    .account(&selection.account_id)
                     .map(|a| a.reset_at)
-                    .unwrap_or(0)
-            };
-            state
-                .store
-                .update_account_status(&selection.account_id, new_status, reset_at);
+                    .unwrap_or(0);
+                state
+                    .store
+                    .update_account_status(&selection.account_id, new_status, reset_at);
+            }
+            change
+        } {
             match &outcome {
                 Outcome::QuotaExhausted { until_ms } => {
                     logging::log_account_state(
@@ -1649,16 +1652,14 @@ fn report_refresh_failure(
     logging::log_account_state(account_id, label, state_name, &detail);
 }
 
+/// @cc [owner:ghuntley,label:proxy] status-persisted-under-pool-lock
+/// `report_outcome` MUST apply an outcome to the pool and persist the resulting status while
+/// holding the pool lock, so status writes reach the store in the order the pool made them and a
+/// later refusal is never overwritten by an earlier attempt's result.
 fn report_outcome(state: &Arc<AppState>, account_id: &str, outcome: Outcome) {
-    let status_change = {
-        let mut pool = state.pool.lock().unwrap();
-        pool.report(account_id, outcome)
-    };
-    if let Some(new_status) = status_change {
-        let reset_at = {
-            let pool = state.pool.lock().unwrap();
-            pool.account(account_id).map(|a| a.reset_at).unwrap_or(0)
-        };
+    let mut pool = state.pool.lock().unwrap();
+    if let Some(new_status) = pool.report(account_id, outcome) {
+        let reset_at = pool.account(account_id).map(|a| a.reset_at).unwrap_or(0);
         state
             .store
             .update_account_status(account_id, new_status, reset_at);

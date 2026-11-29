@@ -1464,3 +1464,30 @@ fn test_quota_reports_never_lift_a_refused_or_disabled_account(tc: TestCase) {
         assert_eq!(built.core.accounts[&id].account.status, before);
     }
 }
+
+#[hegel::test]
+fn test_refusal_generation_counts_every_refusal(tc: TestCase) {
+    let mut built = build(2, 2);
+    let id = built.accounts[0].clone();
+    let steps: Vec<u8> = tc.draw(gs::vecs(gs::integers::<u8>().max_value(3)).max_size(20));
+    let mut expected = 0u64;
+    for step in steps {
+        let before = built.core.refusal_generation(&id);
+        match step {
+            0 => {
+                built.core.report(&id, Outcome::AuthFailed);
+                expected += 1;
+            }
+            1 => {
+                built.core.set_status(&id, AccountStatus::AuthError, 0);
+                expected += 1;
+            }
+            2 => built.core.set_status(&id, AccountStatus::Healthy, 0),
+            _ => {
+                built.core.report(&id, Outcome::QuotaExhausted { until_ms: 10 });
+            }
+        }
+        assert!(built.core.refusal_generation(&id) >= before);
+        assert_eq!(built.core.refusal_generation(&id), expected);
+    }
+}

@@ -53,6 +53,10 @@ pub struct PoolCore {
     /// Per-account, per-model cooldowns: the upstream refused this model on this account while
     /// the account keeps serving its other models.
     model_cooldowns: HashMap<String, HashMap<String, i64>>,
+    /// How many times each account was refused (moved to `AuthError`), whether or not the pool
+    /// holds it yet: a version that a re-login compares to detect a refusal that arrived while it
+    /// ran, without relying on clocks.
+    refusals: HashMap<String, u64>,
     /// When each account's weekly quota next renews (epoch ms), as its backend's usage reports
     /// it. Selection prefers the account that renews soonest; unknown sorts last.
     weekly_renewals: HashMap<String, i64>,
@@ -73,6 +77,7 @@ impl PoolCore {
             catalog: HashMap::new(),
             surfaces,
             model_cooldowns: HashMap::new(),
+            refusals: HashMap::new(),
             weekly_renewals: HashMap::new(),
             inflight_cap: DEFAULT_INFLIGHT_CAP,
             yielding: HashSet::new(),
@@ -470,6 +475,9 @@ impl PoolCore {
     /// refused or disabled account leaves that state only through the operator (enable,
     /// re-login), never through a late report of another request.
     pub fn report(&mut self, account_id: &str, outcome: Outcome) -> Option<AccountStatus> {
+        if matches!(outcome, Outcome::AuthFailed) && self.accounts.contains_key(account_id) {
+            self.count_refusal(account_id);
+        }
         let state = self.accounts.get_mut(account_id)?;
         let locked = matches!(
             state.account.status,
@@ -490,7 +498,22 @@ impl PoolCore {
         }
     }
 
+    /// @cc [owner:ghuntley,label:pool] refusal-generation
+    /// `refusal_generation` MUST increase every time `report` or `set_status` moves the account
+    /// to `AuthError` (including for an account the pool does not hold yet), and MUST never
+    /// decrease.
+    pub fn refusal_generation(&self, account_id: &str) -> u64 {
+        self.refusals.get(account_id).copied().unwrap_or(0)
+    }
+
+    fn count_refusal(&mut self, account_id: &str) {
+        *self.refusals.entry(account_id.to_string()).or_default() += 1;
+    }
+
     pub fn set_status(&mut self, account_id: &str, status: AccountStatus, reset_at: i64) {
+        if status == AccountStatus::AuthError {
+            self.count_refusal(account_id);
+        }
         if let Some(s) = self.accounts.get_mut(account_id) {
             s.account.status = status;
             s.account.reset_at = reset_at;
