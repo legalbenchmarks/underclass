@@ -19,6 +19,8 @@ pub enum UsageDialect {
     Chat,
     /// Anthropic Messages API: `message_start` carries input usage, `message_delta` output.
     Anthropic,
+    /// Gemini API: each chunk carries the running `usageMetadata`; the last one is final.
+    Gemini,
 }
 
 fn pair(value: &Value, input: &str, output: &str) -> Option<TokenCounts> {
@@ -51,7 +53,39 @@ pub fn usage_from_dialect(value: &Value, dialect: UsageDialect) -> Option<TokenC
                 output_tokens: usage.get("output_tokens").and_then(Value::as_i64)?,
             })
         }
+        UsageDialect::Gemini => gemini_counts(value),
     }
+}
+
+/// @cc [owner:ghuntley,label:accounting] gemini-usage-metadata
+/// `gemini_counts` MUST read a Gemini body's `usageMetadata`: input is `promptTokenCount`
+/// (which already includes cached tokens), output is `candidatesTokenCount` plus
+/// `thoughtsTokenCount` (each absent one counts 0, but at least one must be present). Negative or
+/// non-integer values, or no `promptTokenCount`, MUST yield None.
+pub fn gemini_counts(value: &Value) -> Option<TokenCounts> {
+    let usage = value.get("usageMetadata")?;
+    let input_tokens = usage.get("promptTokenCount")?.as_i64()?;
+    let candidates = usage.get("candidatesTokenCount").map(Value::as_i64);
+    let thoughts = usage.get("thoughtsTokenCount").map(Value::as_i64);
+    if candidates.is_none() && thoughts.is_none() {
+        return None;
+    }
+    let candidates = candidates.unwrap_or(Some(0))?;
+    let thoughts = thoughts.unwrap_or(Some(0))?;
+    (input_tokens >= 0 && candidates >= 0 && thoughts >= 0).then_some(TokenCounts {
+        input_tokens,
+        output_tokens: candidates + thoughts,
+    })
+}
+
+/// The sanitized code of a Gemini (Google RPC) error object. Google reports a numeric `code` and
+/// a `status` name; an unavailable model is reported as an overload, so the pool fails over.
+pub fn gemini_error_code(error: &Value) -> Option<String> {
+    let status = error.get("status").and_then(Value::as_str)?;
+    if status.eq_ignore_ascii_case("UNAVAILABLE") {
+        return Some("overloaded".into());
+    }
+    sanitize_code(&status.to_ascii_lowercase())
 }
 
 /// How an upstream response body ended, as observed by the proxy while passing it through.
@@ -298,6 +332,7 @@ impl UsageTap {
             UsageDialect::Chat => self.finish_chat_event(parsed),
             UsageDialect::Responses => self.finish_responses_event(parsed),
             UsageDialect::Anthropic => self.finish_anthropic_event(parsed),
+            UsageDialect::Gemini => self.finish_gemini_event(parsed),
         }
         self.event_data.clear();
         self.event_name = None;
@@ -446,6 +481,48 @@ impl UsageTap {
         }
     }
 
+    /// @cc [owner:ghuntley,label:accounting] gemini-stream-events
+    /// `finish_gemini_event` MUST keep the latest `usageMetadata` counts, MUST treat a chunk with a
+    /// candidate part as model output, MUST treat an `error` object as a failure with
+    /// `gemini_error_code`, and MUST map a candidate's `finishReason`: `STOP` to completed,
+    /// `MAX_TOKENS` to incomplete, any other reason (safety, recitation, malformed call) to a
+    /// failure carrying that reason.
+    fn finish_gemini_event(&mut self, parsed: Option<Value>) {
+        let Some(value) = parsed else {
+            return;
+        };
+        if let Some(error) = value.get("error").filter(|e| !e.is_null()) {
+            self.set_terminal(StreamOutcome::Failed, gemini_error_code(error));
+            return;
+        }
+        if let Some(counts) = gemini_counts(&value) {
+            self.counts = Some(counts);
+            self.usage = value.get("usageMetadata").cloned();
+        }
+        let candidates = value.get("candidates").and_then(Value::as_array);
+        for candidate in candidates.into_iter().flatten() {
+            if candidate
+                .get("content")
+                .and_then(|c| c.get("parts"))
+                .and_then(Value::as_array)
+                .is_some_and(|parts| !parts.is_empty())
+            {
+                self.saw_output = true;
+            }
+            match candidate.get("finishReason").and_then(Value::as_str) {
+                None | Some("FINISH_REASON_UNSPECIFIED") => {}
+                Some("STOP") => self.set_terminal(StreamOutcome::Completed, None),
+                Some("MAX_TOKENS") => {
+                    self.set_terminal(StreamOutcome::Incomplete, Some("max_tokens".into()))
+                }
+                Some(other) => {
+                    let code = sanitize_code(&other.to_ascii_lowercase());
+                    self.set_terminal(StreamOutcome::Failed, code);
+                }
+            }
+        }
+    }
+
     fn set_terminal(&mut self, outcome: StreamOutcome, code: Option<String>) {
         if self.terminal.is_none() {
             self.terminal = Some((outcome, code));
@@ -469,6 +546,9 @@ impl UsageTap {
                         .flatten()
                         .and_then(|v| v.get("error").filter(|e| !e.is_null()).cloned());
                     match error {
+                        Some(error) if self.dialect == UsageDialect::Gemini => {
+                            (StreamOutcome::Failed, gemini_error_code(&error))
+                        }
                         Some(error) => (StreamOutcome::Failed, error_code(&error)),
                         None => (StreamOutcome::Completed, None),
                     }
@@ -545,6 +625,7 @@ impl UsageTap {
                         output_tokens: usage.get("output_tokens").and_then(Value::as_i64)?,
                     })
                 }
+                UsageDialect::Gemini => gemini_counts(&value),
                 _ => usage_from_json(&value, self.dialect == UsageDialect::Chat),
             }
         }

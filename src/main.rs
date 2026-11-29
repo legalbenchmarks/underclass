@@ -1,6 +1,6 @@
 use underclass::provider::BackendMap;
 use underclass::{
-    claude, cli, codex, config, copilot, flows, logging, models, monitor, opencode, pool, proxy,
+    antigravity, claude, cli, codex, config, copilot, flows, logging, models, monitor, opencode, pool, proxy,
     stats_api, store, tokens, top, ui,
 };
 
@@ -24,6 +24,9 @@ const CLAUDE_USAGE_POLL: std::time::Duration = std::time::Duration::from_secs(12
 const CLAUDE_PLAN_POLL: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
 /// How often each OpenCode Go key's usage meters are polled.
 const OPENCODE_USAGE_POLL: std::time::Duration = std::time::Duration::from_secs(120);
+/// How long a model an Antigravity account does not list stays cooled on it after a model-list
+/// read (at startup, or on the optional periodic poll); a 404 renews it per request.
+const ABSENT_MODEL_COOLDOWN_MS: i64 = 60 * 60 * 1000;
 
 #[derive(Parser)]
 #[command(
@@ -134,6 +137,7 @@ fn serve(bind_override: Option<String>) -> Result<(), Box<dyn std::error::Error>
 /// minted ones. Key and token values MUST NOT be written to diagnostics.
 async fn async_serve(bind_override: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
     let cfg = config::Config::load();
+    antigravity::configure(cfg.antigravity.clone());
     let store = Arc::new(store::Store::open(&cfg.db_path())?);
     store.prune_bindings(
         models::now_ms(),
@@ -197,6 +201,13 @@ async fn async_serve(bind_override: Option<String>) -> Result<(), Box<dyn std::e
         Arc::new(claude::ClaudeBackend {
             cooldown_ms: cfg.claude_cooldown_ms,
         }),
+    );
+    backends.insert(
+        models::BackendId::Antigravity,
+        Arc::new(antigravity::AntigravityBackend::new(
+            cfg.antigravity_cooldown_ms,
+            cfg.antigravity_admission,
+        )),
     );
     backends.insert(
         models::BackendId::OpenCode,
@@ -288,6 +299,18 @@ async fn async_serve(bind_override: Option<String>) -> Result<(), Box<dyn std::e
     // After the other catalogs, so OpenCode's excludes every model they serve.
     refresh_opencode_catalogs_on_boot(&state).await;
     refresh_identities_on_boot(&state).await;
+    // Before serving, so an account that lacks a model is already cooled for it.
+    poll_antigravity_quota(&state).await;
+    if cfg.antigravity_quota_poll_secs > 0 {
+        let state = state.clone();
+        let every = std::time::Duration::from_secs(cfg.antigravity_quota_poll_secs.max(60));
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(every).await;
+                poll_antigravity_quota(&state).await;
+            }
+        });
+    }
     {
         let state = state.clone();
         tokio::spawn(async move {
@@ -375,6 +398,15 @@ async fn async_serve(bind_override: Option<String>) -> Result<(), Box<dyn std::e
         ))
         .with_state(state.clone());
 
+    // The Gemini API surface, served at the root as the Gemini SDKs expect.
+    let gemini_routes = axum::Router::new()
+        .route("/v1beta/models/{model_action}", axum::routing::post(proxy::gemini))
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            proxy::require_proxy_key,
+        ))
+        .with_state(state.clone());
+
     let app = axum::Router::new()
         .route("/admin/api/state", axum::routing::get(ui::state))
         .route("/admin/api/usage", axum::routing::get(ui::usage_summary))
@@ -436,6 +468,7 @@ async fn async_serve(bind_override: Option<String>) -> Result<(), Box<dyn std::e
         ))
         .route("/", axum::routing::get(ui::index))
         .merge(anthropic_alias)
+        .merge(gemini_routes)
         .nest("/v1", v1)
         .layer(axum::middleware::from_fn(
             underclass::correlation::middleware,
@@ -732,6 +765,85 @@ async fn poll_opencode_usage(state: &Arc<proxy::AppState>) {
     }
 }
 
+/// @cc [owner:ghuntley,label:pool] antigravity-quota-poll
+/// `poll_antigravity_quota` MUST, for every Antigravity account that is healthy or cooling (never
+/// a disabled or refused one), read its
+/// model list and quota (a call that costs no model quota), store the view for the admin UI, add
+/// its models to the backend catalog, and cool each model the account has exhausted or does not
+/// list (`antigravity::quota_cooldowns`) on that account only. A failed poll MUST change nothing:
+/// only a proxied request can mark the account rejected (ADR 0018).
+async fn poll_antigravity_quota(state: &Arc<proxy::AppState>) {
+    let accounts: Vec<models::Account> = state
+        .store
+        .list_accounts()
+        .into_iter()
+        .filter(|a| a.backend == models::BackendId::Antigravity)
+        // A refused account (`auth_error`, such as a TOS_VIOLATION) gets no further calls.
+        .filter(|a| {
+            matches!(
+                a.status,
+                models::AccountStatus::Healthy | models::AccountStatus::Cooling
+            )
+        })
+        .collect();
+    let mut polled = Vec::new();
+    for account in accounts {
+        let token = match state.tokens.access_token(&account).await {
+            Ok(token) => token,
+            Err(e) => {
+                logging::log_account_state(
+                    &account.id,
+                    Some(&account.label),
+                    "quota_poll_failed",
+                    &e.to_string(),
+                );
+                continue;
+            }
+        };
+        let project = antigravity::account_project(&account);
+        match antigravity::fetch_available_models(&state.client, &token, &project).await {
+            Ok(models) => {
+                state.observations.lock().unwrap().insert(
+                    account.id.clone(),
+                    antigravity::usage_view(&models, account.plan.as_deref()),
+                );
+                let ids = antigravity::merge_catalog(&state.store, &models);
+                state
+                    .pool
+                    .lock()
+                    .unwrap()
+                    .set_catalog(models::BackendId::Antigravity, ids);
+                polled.push((account, models));
+            }
+            Err(e) => logging::log_account_state(
+                &account.id,
+                Some(&account.label),
+                "quota_poll_failed",
+                &e.to_string(),
+            ),
+        }
+    }
+    // After every account has added its models, so each one is checked against the whole catalog.
+    let catalog: Vec<String> = state
+        .store
+        .catalog(models::BackendId::Antigravity)
+        .into_iter()
+        .map(|m| m.id)
+        .collect();
+    let now = models::now_ms();
+    for (account, models) in polled {
+        for (model, until) in
+            antigravity::quota_cooldowns(&models, &catalog, now, ABSENT_MODEL_COOLDOWN_MS)
+        {
+            state
+                .pool
+                .lock()
+                .unwrap()
+                .report_model_quota(&account.id, &model, until);
+        }
+    }
+}
+
 /// Reads each Claude Code account's plan from its profile and stores it when it changed.
 ///
 /// Writes only the plan column and resyncs the pool from the store, because `access_token` may
@@ -803,7 +915,7 @@ fn enforce_plan_gates(state: &Arc<proxy::AppState>) {
 }
 
 fn is_generic_label(label: &str) -> bool {
-    matches!(label, "chatgpt" | "github" | "claude") || label.trim().is_empty()
+    matches!(label, "chatgpt" | "github" | "claude" | "antigravity") || label.trim().is_empty()
 }
 
 /// @cc [owner:ghuntley,label:auth] scheduled-rotation-never-bricks-account
@@ -863,6 +975,16 @@ async fn refresh_identities_on_boot(state: &Arc<proxy::AppState>) {
                     }
                     Err(_) => None,
                 }
+            }
+            models::BackendId::Antigravity => {
+                let token = match state.tokens.access_token(&account).await {
+                    Ok(token) => token,
+                    Err(_) => continue,
+                };
+                antigravity::fetch_email(&state.client, &token)
+                    .await
+                    .ok()
+                    .flatten()
             }
             // An API key carries no identity; the operator names the account when adding it.
             models::BackendId::OpenCode => None,

@@ -6,6 +6,7 @@ pub enum BackendId {
     Codex,
     Copilot,
     Claude,
+    Antigravity,
     OpenCode,
 }
 
@@ -15,6 +16,7 @@ impl BackendId {
             BackendId::Codex => "codex",
             BackendId::Copilot => "copilot",
             BackendId::Claude => "claude",
+            BackendId::Antigravity => "antigravity",
             BackendId::OpenCode => "opencode",
         }
     }
@@ -24,6 +26,7 @@ impl BackendId {
             "codex" => Some(BackendId::Codex),
             "copilot" => Some(BackendId::Copilot),
             "claude" => Some(BackendId::Claude),
+            "antigravity" => Some(BackendId::Antigravity),
             "opencode" => Some(BackendId::OpenCode),
             _ => None,
         }
@@ -31,11 +34,12 @@ impl BackendId {
 
     /// Every backend, in the stable order the pool uses for its fallback: an unknown model goes
     /// to the first backend that declares the surface, so OpenCode stays last.
-    pub fn all() -> [BackendId; 4] {
+    pub fn all() -> [BackendId; 5] {
         [
             BackendId::Codex,
             BackendId::Copilot,
             BackendId::Claude,
+            BackendId::Antigravity,
             BackendId::OpenCode,
         ]
     }
@@ -62,6 +66,8 @@ pub enum Surface {
     OpenAI,
     /// Anthropic Messages API: `/v1/messages`, `/v1/messages/count_tokens`.
     Anthropic,
+    /// Gemini API: `/v1beta/models/{model}:generateContent`, `:streamGenerateContent`.
+    Gemini,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

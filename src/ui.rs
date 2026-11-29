@@ -223,6 +223,9 @@ pub async fn start_flow(
         )
         .await
         .map_err(|e| e.to_string()),
+        BackendId::Antigravity => crate::antigravity::start_flow(state.flows.clone(), None)
+            .await
+            .map_err(|e| e.to_string()),
         BackendId::OpenCode => {
             return (
                 StatusCode::BAD_REQUEST,
@@ -264,21 +267,34 @@ pub async fn submit_flow_code(
     Path(id): Path<String>,
     Json(body): Json<FlowCodeBody>,
 ) -> Response {
-    match crate::claude::submit_code(
-        state.client.clone(),
-        state.store.clone(),
-        state.flows.clone(),
-        &id,
-        &body.code,
-    )
-    .await
-    {
+    let backend = state.flows.get(&id).map(|flow| flow.backend);
+    let result = match backend {
+        Some(BackendId::Antigravity) => crate::antigravity::submit_code(
+            state.client.clone(),
+            state.store.clone(),
+            state.flows.clone(),
+            &id,
+            &body.code,
+        )
+        .await
+        .map_err(|e| e.to_string()),
+        _ => crate::claude::submit_code(
+            state.client.clone(),
+            state.store.clone(),
+            state.flows.clone(),
+            &id,
+            &body.code,
+        )
+        .await
+        .map_err(|e| e.to_string()),
+    };
+    match result {
         Ok(account_id) => {
             Json(json!({ "account_id": account_id, "status": "authorized" })).into_response()
         }
         Err(e) => (
             StatusCode::BAD_GATEWAY,
-            Json(json!({ "error": "flow_failed", "message": e.to_string() })),
+            Json(json!({ "error": "flow_failed", "message": e })),
         )
             .into_response(),
     }
@@ -355,6 +371,11 @@ pub async fn relogin_account(
         )
         .await
         .map_err(|e| e.to_string()),
+        BackendId::Antigravity => {
+            crate::antigravity::start_flow(state.flows.clone(), Some(id.clone()))
+                .await
+                .map_err(|e| e.to_string())
+        }
         BackendId::OpenCode => {
             return (
                 StatusCode::BAD_REQUEST,

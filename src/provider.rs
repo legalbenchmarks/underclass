@@ -31,6 +31,19 @@ pub trait Backend: Send + Sync {
 
     fn prepare_body(&self, _body: &mut Value) {}
 
+    /// Rewrites the outbound body with the request's context at hand: the selected account, the
+    /// sticky key, the model and the client's route. Backends whose upstream wraps the client's
+    /// body (such as Antigravity's Cloud Code envelope) override it; the default is `prepare_body`.
+    fn prepare_body_for(&self, body: &mut Value, _context: &BodyContext<'_>) {
+        self.prepare_body(body);
+    }
+
+    /// A transform applied to the upstream response body before the usage tap, the pre-output
+    /// hold and the client see it. `None` (the default) passes the body through unchanged.
+    fn response_transform(&self, _target: &str, _stream: bool) -> Option<Box<dyn BodyTransform>> {
+        None
+    }
+
     /// Whether this backend steps aside for a model that another backend also serves. A
     /// gateway with a broad catalog (OpenCode Go) yields, so it never takes traffic meant for a
     /// first-party subscription, even when the catalogs overlap after a later refresh or edit.
@@ -105,9 +118,59 @@ pub trait Backend: Send + Sync {
         None
     }
 
+    /// Whether an upstream status means the access token may be stale, so the proxy refreshes it
+    /// once and retries the same account before classifying the response.
+    fn refresh_on_status(&self, status: u16) -> bool {
+        matches!(status, 401 | 403)
+    }
+
+    /// Whether a non-2xx response that was not refreshed moves the request to another account.
+    /// Backends whose upstream penalizes rotation (a fingerprint-type refusal spread across the
+    /// pool) return false for those responses, which then go back to the client as they came.
+    fn failover_on(&self, _status: u16, _body: &str) -> bool {
+        true
+    }
+
+    /// A hard admission limit per account, enforced before each attempt: at most `max_inflight`
+    /// requests at once and at least `min_interval_ms` between request starts. A request over
+    /// the limit waits up to `max_wait_ms` for its account. `None` (the default) admits at once.
+    fn admission(&self) -> Option<Admission> {
+        None
+    }
+
     fn classify(&self, status: u16, _body: &str, headers: &HeaderMap, now_ms: i64) -> Outcome {
         crate::health::classify(status, headers, self.default_cooldown_ms(), now_ms)
     }
+}
+
+/// A per-account admission limit (`Backend::admission`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Admission {
+    pub max_inflight: u32,
+    pub min_interval_ms: i64,
+    pub max_wait_ms: i64,
+}
+
+/// What `Backend::prepare_body_for` knows about the request it prepares.
+pub struct BodyContext<'a> {
+    pub account: &'a Account,
+    pub sticky: Option<&'a str>,
+    pub model: &'a str,
+    /// The client's route below the surface prefix, with its query string.
+    pub target: &'a str,
+}
+
+/// A stateful rewrite of a response body that arrives in chunks of arbitrary size.
+///
+/// @cc [owner:ghuntley,label:proxy] body-transform-chunking
+/// A transform's output MUST NOT depend on how the upstream split the body into chunks: the
+/// concatenation of every `push` result followed by `finish` MUST equal the transform of the
+/// whole body pushed at once.
+pub trait BodyTransform: Send {
+    /// Consumes the next upstream chunk and returns the bytes ready for the client (possibly none).
+    fn push(&mut self, chunk: &[u8]) -> Vec<u8>;
+    /// Returns whatever is still buffered once the upstream body has ended.
+    fn finish(&mut self) -> Vec<u8>;
 }
 
 pub type BackendMap = std::collections::HashMap<BackendId, std::sync::Arc<dyn Backend>>;

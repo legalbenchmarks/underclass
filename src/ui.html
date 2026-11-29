@@ -83,7 +83,7 @@
 </head>
 <body>
 <main>
-  <h1>underclass <small>pooled Codex, Copilot, Claude and OpenCode Go subscriptions</small></h1>
+  <h1>underclass <small>pooled Codex, Copilot, Claude, Antigravity and OpenCode Go subscriptions</small></h1>
 
   <section class="card">
     <div class="row" style="justify-content: space-between">
@@ -185,6 +185,7 @@
       <option value="codex">codex</option>
       <option value="copilot">copilot</option>
       <option value="claude">claude</option>
+      <option value="antigravity">antigravity</option>
       <option value="opencode">opencode</option>
     </select>
     <label>models (JSON array of {id, name, context, input, output})</label>
@@ -207,6 +208,7 @@
       <option value="codex">ChatGPT / Codex</option>
       <option value="copilot">GitHub Copilot</option>
       <option value="claude">Claude Code (Anthropic)</option>
+      <option value="antigravity">Google Antigravity (AI Pro / Ultra)</option>
       <option value="opencode">OpenCode Go (API key)</option>
     </select>
     <div id="enterpriseWrap" style="display:none">
@@ -232,13 +234,13 @@
     <button onclick="closeFlow()">Cancel</button>
   </div>
   <div id="flowAwaitingCode" style="display:none">
-    <p>Sign in at <a id="flowAuthorizeUrl" target="_blank" rel="noopener"></a>, then paste the code it shows.</p>
+    <p>Sign in at <a id="flowAuthorizeUrl" target="_blank" rel="noopener"></a>, then <span id="flowCodeAsk">paste the code it shows</span>.</p>
     <input id="flowCodeInput" placeholder="code#state">
     <div class="row" style="margin-top:12px">
       <button class="primary" onclick="submitFlowCode()">Finish</button>
       <button onclick="closeFlow()">Cancel</button>
     </div>
-    <p class="muted">The callback page shows a code like <code>abc123#state</code>. Paste the whole thing.</p>
+    <p class="muted" id="flowCodeHint">The callback page shows a code like <code>abc123#state</code>. Paste the whole thing.</p>
   </div>
   <div id="flowDone" style="display:none">
     <p>✅ Account authorized.</p>
@@ -331,6 +333,10 @@ const PLAN_INFO = {
     team: { name: 'Team', price: '$25 / seat / month' },
     enterprise: { name: 'Enterprise', price: 'custom' },
   },
+  antigravity: {
+    pro: { name: 'Google AI Pro', price: '$19.99 / month' },
+    ultra: { name: 'Google AI Ultra', price: 'per Google One' },
+  },
   opencode: {
     go: { name: 'Go', price: '$10 / month' },
     'go-plus': { name: 'Go Plus', price: '$40 / month' },
@@ -377,10 +383,26 @@ function formatMonthly(account, now = Date.now()) {
   return `Month: ${left}, ${formatRenewal(meter.resets_at_ms, now).toLowerCase()}`;
 }
 
-// The weekly cell; model-scoped windows (such as Fable) and the OpenCode Go month show in its
-// tooltip.
+// @cc [owner:ghuntley,label:ui] antigravity-model-quota
+// An Antigravity account's per-model quota MUST show one line per model with its percent left
+// and renewal; a model with unknown quota MUST read as unknown, and other backends yield ''.
+function formatModelQuota(account, now = Date.now()) {
+  if (account.backend !== 'antigravity') return '';
+  const models = account.observation?.models;
+  if (!Array.isArray(models) || models.length === 0) return '';
+  return models.map(m => {
+    const left = typeof m.remaining === 'number'
+      ? Math.round(Math.max(0, Math.min(1, m.remaining)) * 100) + '% left'
+      : 'unknown';
+    const renew = m.resets_at_ms ? ', ' + formatRenewal(m.resets_at_ms, now).toLowerCase() : '';
+    return `${m.id}: ${left}${renew}`;
+  }).join('\n');
+}
+
+// The weekly cell; model-scoped windows (such as Fable), the OpenCode Go month and the
+// Antigravity per-model quota show in its tooltip.
 function weekCell(a) {
-  const scoped = formatScoped(a) || formatMonthly(a);
+  const scoped = formatScoped(a) || formatMonthly(a) || formatModelQuota(a);
   const attrs = scoped ? ` class="nowrap plan-hint" tabindex="0" data-tip="${esc(scoped)}"` : ' class="nowrap"';
   return `<td${attrs}>${formatRemaining(a, 604800)}</td>`;
 }
@@ -632,7 +654,7 @@ function snippet(catalog) {
   for (const backend of Object.keys(catalog || {})) {
     // The Anthropic surface is not OpenAI-shaped, so its models do not belong in an
     // OpenAI-compatible provider block.
-    if (backend === 'claude') continue;
+    if (backend === 'claude' || backend === 'antigravity') continue;
     for (const m of catalog[backend]) models[m.id] = { name: m.name };
   }
   return {
@@ -759,6 +781,7 @@ function pollFlow(flowId) {
     } else if (state.state === 'awaiting_code') {
       clearInterval(flowTimer);
       document.getElementById('flowAwaitingCode').style.display = 'block';
+      showCodePrompt(data.flow.backend);
       const link = document.getElementById('flowAuthorizeUrl');
       link.href = state.authorize_url; link.textContent = state.authorize_url;
     } else if (state.state === 'authorized') {
@@ -775,6 +798,22 @@ function pollFlow(flowId) {
       document.getElementById('flowError').textContent = state.message;
     }
   }, 2000);
+}
+
+// @cc [owner:ghuntley,label:ui] antigravity-paste-prompt
+// An Antigravity flow MUST ask for the full address of the page Google redirects to (a localhost
+// page that does not load on a server); every other paste-back flow keeps the code#state prompt.
+function showCodePrompt(backend) {
+  const antigravity = backend === 'antigravity';
+  document.getElementById('flowCodeAsk').textContent = antigravity
+    ? 'copy the full address of the page Google sends you to and paste it here'
+    : 'paste the code it shows';
+  document.getElementById('flowCodeInput').placeholder = antigravity
+    ? 'http://localhost:51121/oauth-callback?state=…&code=…'
+    : 'code#state';
+  document.getElementById('flowCodeHint').innerHTML = antigravity
+    ? 'That page says it cannot be reached: that is expected. Its address holds the sign-in code.'
+    : 'The callback page shows a code like <code>abc123#state</code>. Paste the whole thing.';
 }
 
 function closeFlow() {

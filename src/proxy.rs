@@ -32,6 +32,8 @@ const PRE_OUTPUT_HOLD_BYTES: usize = 1024 * 1024;
 const STRIPPED_CLIENT_HEADERS: &[&str] = &[
     "authorization",
     "x-api-key",
+    "x-goog-api-key",
+    "x-goog-user-project",
     "cookie",
     "host",
     "content-length",
@@ -251,9 +253,10 @@ fn usage_is_stream(body: &Value, content_type: &[u8]) -> bool {
 }
 
 /// @cc [owner:ghuntley,label:security] proxy-key-gate
-/// When a proxy key is configured, requests to `/v1/*` MUST be rejected with 401 unless the
-/// `Authorization` header carries exactly `Bearer <proxy_key>`, or the `x-api-key` header
-/// carries exactly `<proxy_key>`. When no key is configured (localhost-only mode) requests pass.
+/// When a proxy key is configured, requests to `/v1/*` and `/v1beta/*` MUST be rejected with 401
+/// unless the `Authorization` header carries exactly `Bearer <proxy_key>`, or the `x-api-key` or
+/// `x-goog-api-key` header carries exactly `<proxy_key>`. When no key is configured
+/// (localhost-only mode) requests pass.
 pub async fn require_proxy_key(
     State(state): State<Arc<AppState>>,
     req: Request,
@@ -267,10 +270,12 @@ pub async fn require_proxy_key(
             .and_then(|v| v.strip_prefix("Bearer "))
             .map(str::to_string)
             .or_else(|| {
-                req.headers()
-                    .get("x-api-key")
-                    .and_then(|v| v.to_str().ok())
-                    .map(str::to_string)
+                ["x-api-key", "x-goog-api-key"].iter().find_map(|name| {
+                    req.headers()
+                        .get(*name)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string)
+                })
             });
         match provided {
             Some(key) if key == *expected => {}
@@ -373,6 +378,11 @@ pub async fn messages(State(state): State<Arc<AppState>>, req: Request) -> Respo
     run(state, req, Surface::Anthropic).await
 }
 
+/// The Gemini API surface (`/v1beta/models/{model}:{action}`). The model comes from the route.
+pub async fn gemini(State(state): State<Arc<AppState>>, req: Request) -> Response {
+    run(state, req, Surface::Gemini).await
+}
+
 /// @cc [owner:ghuntley,label:proxy] surface-client-admission
 /// A request MUST be rejected with 403 before any pooled credential is used when no backend
 /// serving the requested surface admits it as a client.
@@ -413,7 +423,7 @@ async fn run(state: Arc<AppState>, req: Request, surface: Surface) -> Response {
         .unwrap_or_else(|| path.clone());
     // The Anthropic API is called with the client's own query string (`?beta=true`).
     let target = match surface {
-        Surface::Anthropic => req
+        Surface::Anthropic | Surface::Gemini => req
             .uri()
             .path_and_query()
             .map(|value| value.as_str().to_string())
@@ -455,23 +465,39 @@ async fn run(state: Arc<AppState>, req: Request, surface: Surface) -> Response {
     };
 
     if !surface_accepts_client(&state, surface, &client_headers, &body) {
+        let message = match surface {
+            Surface::Gemini => {
+                "this endpoint is paused by the pool's circuit breaker; see the server log"
+            }
+            _ => "this endpoint only accepts official Claude Code clients",
+        };
         return attach_request_id(
-            error_response(
-                StatusCode::FORBIDDEN,
-                "this endpoint only accepts official Claude Code clients",
-                "client_not_allowed",
-            ),
+            error_response(StatusCode::FORBIDDEN, message, "client_not_allowed"),
             &request_id,
         );
     }
 
-    let model = crate::models::normalize_model_name(
-        body.get("model")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default(),
-    );
+    let model = match surface {
+        Surface::Gemini => crate::gemini::model_from_path(&path),
+        _ => crate::models::normalize_model_name(
+            body.get("model")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default(),
+        ),
+    };
+    if surface == Surface::Gemini && !crate::gemini::model_allowed(&model) {
+        return attach_request_id(
+            error_response(
+                StatusCode::NOT_FOUND,
+                "this endpoint serves Gemini models only (gemini-*)",
+                "model_not_found",
+            ),
+            &request_id,
+        );
+    }
     let sticky = match surface {
         Surface::Anthropic => crate::claude::sticky_key(&client_headers, &body),
+        Surface::Gemini => crate::gemini::sticky_key(&client_headers, &body),
         Surface::OpenAI => extract_sticky_key(&body, session_header.as_deref()),
     };
 
@@ -691,9 +717,24 @@ async fn attempt_account(
     };
     let label = Some(account.label.as_str());
 
-    {
-        let mut pool = state.pool.lock().unwrap();
-        pool.acquire(&selection.account_id);
+    match backend.admission() {
+        Some(admission) => {
+            if !admit(state, &selection.account_id, admission).await {
+                tracing::warn!(request_id = %request_id, backend = %selection.backend.as_str(), "admission.timed_out");
+                return Attempt::Respond(attach_request_id(
+                    error_response(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        "this subscription is at its concurrency limit; retry shortly",
+                        "admission_timeout",
+                    ),
+                    request_id,
+                ));
+            }
+        }
+        None => {
+            let mut pool = state.pool.lock().unwrap();
+            pool.acquire(&selection.account_id);
+        }
     }
     let guard = InflightGuard {
         pool: state.pool.clone(),
@@ -757,7 +798,15 @@ async fn attempt_account(
         // The upstream validates the client's own body, so it travels byte for byte.
         body_bytes.to_vec()
     } else {
-        backend.prepare_body(&mut outbound_body);
+        backend.prepare_body_for(
+            &mut outbound_body,
+            &crate::provider::BodyContext {
+                account: &account,
+                sticky,
+                model,
+                target,
+            },
+        );
         serde_json::to_vec(&outbound_body).unwrap_or_else(|_| body_bytes.to_vec())
     };
 
@@ -868,8 +917,7 @@ async fn attempt_account(
         );
     }
 
-    if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
-        && refreshed.insert(selection.account_id.clone())
+    if backend.refresh_on_status(status.as_u16()) && refreshed.insert(selection.account_id.clone())
     {
         let body_text = response.text().await.unwrap_or_default();
         let mut record = usage_record(
@@ -939,6 +987,7 @@ async fn attempt_account(
             ));
         }
         let outcome = backend.classify(status.as_u16(), &body_text, &resp_headers, now_ms());
+        let failover = backend.failover_on(status.as_u16(), &body_text);
         let transient_backoff = matches!(outcome, Outcome::Transient)
             .then(|| backend.transient_backoff_until_ms(&resp_headers, now_ms()))
             .flatten();
@@ -1024,7 +1073,9 @@ async fn attempt_account(
                 .to_string(),
             body_text,
         );
-        if transient_backoff.is_some() {
+        if !failover {
+            Attempt::Respond(attach_request_id(replay, request_id))
+        } else if transient_backoff.is_some() {
             Attempt::Overloaded {
                 account_id: selection.account_id.clone(),
                 replay,
@@ -1039,8 +1090,13 @@ async fn attempt_account(
             .cloned()
             .unwrap_or(http::HeaderValue::from_static("application/json"));
         let status_code = status;
-        let is_stream = usage_is_stream(&outbound_body, content_type.as_bytes());
-        let mut stream = response.bytes_stream();
+        let is_stream = usage_is_stream(&outbound_body, content_type.as_bytes())
+            || crate::gemini::is_stream_target(target);
+        let mut stream: futures::stream::BoxStream<'static, reqwest::Result<axum::body::Bytes>> =
+            match backend.response_transform(target, is_stream) {
+                Some(transform) => transformed(response.bytes_stream(), transform).boxed(),
+                None => response.bytes_stream().boxed(),
+            };
         let mut finish = UsageFinish {
             store: state.store.clone(),
             logs: state.logs.clone(),
@@ -1172,6 +1228,46 @@ async fn attempt_account(
     }
 }
 
+/// @cc [owner:ghuntley,label:proxy] response-transform-before-tap
+/// A backend's response transform MUST apply to every byte of a 2xx body before the usage tap, the
+/// pre-output hold, an overload replay and the client see it, and an upstream transport error
+/// MUST end the transformed stream after the bytes already emitted, without a `finish` flush.
+fn transformed<S>(
+    inner: S,
+    transform: Box<dyn crate::provider::BodyTransform>,
+) -> impl futures::Stream<Item = reqwest::Result<axum::body::Bytes>> + Send + 'static
+where
+    S: futures::Stream<Item = reqwest::Result<axum::body::Bytes>> + Send + Unpin + 'static,
+{
+    futures::stream::unfold(
+        Some((inner, transform)),
+        |state| async move {
+            let (mut inner, mut transform) = state?;
+            loop {
+                match inner.next().await {
+                    Some(Ok(chunk)) => {
+                        let out = transform.push(&chunk);
+                        if !out.is_empty() {
+                            return Some((
+                                Ok(axum::body::Bytes::from(out)),
+                                Some((inner, transform)),
+                            ));
+                        }
+                    }
+                    Some(Err(error)) => return Some((Err(error), None)),
+                    None => {
+                        let out = transform.finish();
+                        if out.is_empty() {
+                            return None;
+                        }
+                        return Some((Ok(axum::body::Bytes::from(out)), None));
+                    }
+                }
+            }
+        },
+    )
+}
+
 /// @cc [owner:ghuntley,label:proxy] pre-output-hold-bounded
 /// `hold_until_output` MUST buffer upstream chunks (fed to the tap, in order) only until the tap
 /// sees model output or a terminal event, the stream ends or errors, `PRE_OUTPUT_HOLD` elapses,
@@ -1203,6 +1299,42 @@ async fn hold_until_output<S>(
             }
             Err(_) => return,
         }
+    }
+}
+
+/// When each account last started a request, for `Backend::admission` pacing.
+fn last_starts() -> &'static Mutex<std::collections::HashMap<String, i64>> {
+    static LAST: std::sync::OnceLock<Mutex<std::collections::HashMap<String, i64>>> =
+        std::sync::OnceLock::new();
+    LAST.get_or_init(Default::default)
+}
+
+/// @cc [owner:ghuntley,label:proxy] admission-hard-limit
+/// `admit` MUST acquire the account's in-flight slot only while it holds fewer than
+/// `max_inflight` requests and at least `min_interval_ms` have passed since its last admitted
+/// start, checking and acquiring under the pool lock so two requests never both take the last
+/// slot; it MUST give up and acquire nothing after `max_wait_ms`.
+async fn admit(state: &Arc<AppState>, account_id: &str, admission: crate::provider::Admission) -> bool {
+    let deadline = now_ms().saturating_add(admission.max_wait_ms.max(0));
+    loop {
+        let now = now_ms();
+        {
+            let mut pool = state.pool.lock().unwrap();
+            let inflight = pool.accounts.get(account_id).map(|a| a.inflight).unwrap_or(0);
+            let mut starts = last_starts().lock().unwrap();
+            let last = starts.get(account_id).copied().unwrap_or(i64::MIN / 2);
+            if inflight < admission.max_inflight.max(1)
+                && now.saturating_sub(last) >= admission.min_interval_ms
+            {
+                pool.acquire(account_id);
+                starts.insert(account_id.to_string(), now);
+                return true;
+            }
+        }
+        if now >= deadline {
+            return false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
 }
 
