@@ -269,15 +269,27 @@ pub async fn submit_flow_code(
 ) -> Response {
     let backend = state.flows.get(&id).map(|flow| flow.backend);
     let result = match backend {
-        Some(BackendId::Antigravity) => crate::antigravity::submit_code(
-            state.client.clone(),
-            state.store.clone(),
-            state.flows.clone(),
-            &id,
-            &body.code,
-        )
-        .await
-        .map_err(|e| e.to_string()),
+        Some(BackendId::Antigravity) => {
+            match crate::antigravity::submit_code(
+                state.client.clone(),
+                state.store.clone(),
+                state.flows.clone(),
+                &id,
+                &body.code,
+            )
+            .await
+            {
+                // Read the new account's models now: this merges and publishes the catalog
+                // under its lock and stores the quota view; a refusal marks the account.
+                Ok(account_id) => match crate::antigravity::refresh_quota(&state, &account_id).await {
+                    Err(crate::antigravity::RefreshError::Refused) => Err(
+                        "Google refused this account (403); it is added but out of the pool".to_string(),
+                    ),
+                    _ => Ok(account_id),
+                },
+                Err(e) => Err(e.to_string()),
+            }
+        }
         _ => crate::claude::submit_code(
             state.client.clone(),
             state.store.clone(),

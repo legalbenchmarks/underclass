@@ -687,14 +687,15 @@ fn eligible_now(
 fn refuse_account(state: &crate::proxy::AppState, backend: &dyn Backend, account: &Account) {
     let _ = backend.stream_failure_outcome("permission_denied", now_ms());
     backend.account_refused(&account.id);
-    state
-        .store
-        .update_account_status(&account.id, AccountStatus::AuthError, 0);
-    state
-        .pool
-        .lock()
-        .unwrap()
-        .set_status(&account.id, AccountStatus::AuthError, 0);
+    {
+        // Under the pool lock, so the housekeeping sync (which holds it while it copies the
+        // store into the pool) cannot overwrite the refusal with an older snapshot.
+        let mut pool = state.pool.lock().unwrap();
+        state
+            .store
+            .update_account_status(&account.id, AccountStatus::AuthError, 0);
+        pool.set_status(&account.id, AccountStatus::AuthError, 0);
+    }
     crate::logging::log_account_state(
         &account.id,
         Some(&account.label),
@@ -909,21 +910,9 @@ once with it, then sign in again"
             account
         }
     };
-    let models =
-        match fetch_available_models(&client, &tokens.access_token, &account_project(&account))
-            .await
-        {
-            Err(AuthError::Status(status @ (401 | 403))) => {
-                return Err(AuthError::Failed(format!(
-                    "Google refused this account's model list ({status}); it is not added"
-                )));
-            }
-            other => other.ok(),
-        };
+    // The model list is read right after sign-in through `refresh_quota` (by the caller), the
+    // one path that merges and publishes the catalog under its lock.
     store.upsert_account(&account);
-    if let Some(models) = models {
-        merge_catalog(&store, &models);
-    }
     flows.set_state(
         flow_id,
         FlowState::Authorized {
