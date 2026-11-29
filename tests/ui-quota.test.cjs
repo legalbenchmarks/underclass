@@ -153,3 +153,14 @@ test('esc makes text safe inside quoted attributes', () => {
   assert.equal(context.esc(`a"b'c<d>&`), 'a&quot;b&#39;c&lt;d&gt;&amp;');
   assert.doesNotMatch(context.formatPlan({ backend: 'claude', plan: 'x" onmouseover="alert(1)' }), /" onmouseover="/);
 });
+
+test('every backend shows its monochrome mark before its name, unknown ones only their id', () => {
+  for (const [id, name] of [['codex', 'Codex'], ['copilot', 'Copilot'], ['claude', 'Claude'], ['antigravity', 'Antigravity'], ['opencode', 'OpenCode Go']]) {
+    const chip = context.backendChip(id);
+    assert.match(chip, /^<span class="backend-chip" title="[a-z]+"><svg[^>]*viewBox="0 0 24 24"/, id);
+    assert.ok(chip.endsWith(`</svg>${name}</span>`), id);
+  }
+  assert.equal(context.backendChip('<x>'), '<span class="backend-chip" title="&lt;x&gt;">&lt;x&gt;</span>');
+  assert.equal(context.backendChip(null), '—');
+  assert.equal(context.backendChip(undefined), '—');
+});
