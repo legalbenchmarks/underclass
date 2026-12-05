@@ -473,6 +473,121 @@ fn surface_accepts_client(
         .any(|backend| backend.accepts_client(headers, body))
 }
 
+fn is_claude_family(model: &str) -> bool {
+    model == "claude" || model.starts_with("claude-") || model.starts_with("anthropic/claude-")
+}
+
+fn is_gemini_family(model: &str) -> bool {
+    model == "gemini" || model.starts_with("gemini-") || model.starts_with("google/gemini-")
+}
+
+fn bound_log_field(value: &str, max_bytes: usize) -> &str {
+    if value.len() <= max_bytes {
+        return value;
+    }
+    let mut end = max_bytes;
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    &value[..end]
+}
+
+/// @cc [owner:ghuntley,label:proxy] surface-model-guard
+/// Every surface MUST validate the requested action and model before `maybe_reset`, account
+/// selection, or any `model_cooling`: `Surface::Gemini` enforces `gemini-actions-allowed` and
+/// `gemini-models-only`; `Surface::Anthropic` rejects empty models with 400 and enforces
+/// `claude-models-only` (404 `model_not_found`); `Surface::OpenAI` rejects empty models with 400
+/// and, when no OpenAI-surface backend catalogs the model, rejects Claude/Gemini families and
+/// models cataloged on another surface (including admin-set cross-surface catalogs) with 404
+/// `model_not_found` while preserving ADR 0007 pass-through for unknown non-family models.
+fn surface_request_error(
+    state: &AppState,
+    surface: Surface,
+    path: &str,
+    model: &str,
+) -> Option<(StatusCode, &'static str, &'static str)> {
+    match surface {
+        Surface::Gemini => {
+            if !crate::gemini::action_allowed(path) {
+                return Some((
+                    StatusCode::NOT_FOUND,
+                    "this endpoint serves generateContent and streamGenerateContent only",
+                    "not_found",
+                ));
+            }
+            if !crate::gemini::model_allowed(model) {
+                return Some((
+                    StatusCode::NOT_FOUND,
+                    "this endpoint serves Gemini models only (gemini-*)",
+                    "model_not_found",
+                ));
+            }
+        }
+        Surface::Anthropic => {
+            if model.is_empty() {
+                return Some((
+                    StatusCode::BAD_REQUEST,
+                    "request body must include a non-empty model",
+                    "invalid_request_error",
+                ));
+            }
+            if !crate::claude::model_allowed(model) {
+                let message = if is_claude_family(model) {
+                    "this endpoint serves Claude models with bare claude-* ids (for example claude-opus-5-5)"
+                } else if is_gemini_family(model)
+                    || state
+                        .pool
+                        .lock()
+                        .unwrap()
+                        .serves_on_surface(model, Surface::Gemini)
+                {
+                    "this endpoint serves Claude models only (claude-*); send Gemini models to /v1beta/models/{model}:generateContent or :streamGenerateContent"
+                } else {
+                    "this endpoint serves Claude models only (claude-*); send OpenAI-compatible models to /v1/responses or /v1/chat/completions"
+                };
+                return Some((StatusCode::NOT_FOUND, message, "model_not_found"));
+            }
+        }
+        Surface::OpenAI => {
+            if model.is_empty() {
+                return Some((
+                    StatusCode::BAD_REQUEST,
+                    "request body must include a non-empty model",
+                    "invalid_request_error",
+                ));
+            }
+            let pool = state.pool.lock().unwrap();
+            if pool.serves_on_surface(model, Surface::OpenAI) {
+                return None;
+            }
+            if is_claude_family(model) {
+                return Some((
+                    StatusCode::NOT_FOUND,
+                    "this endpoint serves OpenAI-compatible models only; send Claude models to /v1/messages",
+                    "model_not_found",
+                ));
+            }
+            if is_gemini_family(model) {
+                return Some((
+                    StatusCode::NOT_FOUND,
+                    "this endpoint serves OpenAI-compatible models only; send Gemini models to /v1beta/models/{model}:generateContent or :streamGenerateContent",
+                    "model_not_found",
+                ));
+            }
+            if pool.serves_on_surface(model, Surface::Anthropic)
+                || pool.serves_on_surface(model, Surface::Gemini)
+            {
+                return Some((
+                    StatusCode::NOT_FOUND,
+                    "this model is not served on the OpenAI surface",
+                    "model_not_found",
+                ));
+            }
+        }
+    }
+    None
+}
+
 async fn run(state: Arc<AppState>, req: Request, surface: Surface) -> Response {
     let started = Instant::now();
     let request_id = req
@@ -561,25 +676,18 @@ async fn run(state: Arc<AppState>, req: Request, surface: Surface) -> Response {
                 .unwrap_or_default(),
         ),
     };
-    if surface == Surface::Gemini && !crate::gemini::action_allowed(&path) {
-        return attach_request_id(
-            error_response(
-                StatusCode::NOT_FOUND,
-                "this endpoint serves generateContent and streamGenerateContent only",
-                "not_found",
-            ),
-            &request_id,
+    if let Some((status, message, error_type)) =
+        surface_request_error(&state, surface, &path, &model)
+    {
+        tracing::warn!(
+            request_id = %request_id,
+            surface = ?surface,
+            model = %bound_log_field(&model, 128),
+            status = status.as_u16(),
+            error_type,
+            "request.surface_rejected"
         );
-    }
-    if surface == Surface::Gemini && !crate::gemini::model_allowed(&model) {
-        return attach_request_id(
-            error_response(
-                StatusCode::NOT_FOUND,
-                "this endpoint serves Gemini models only (gemini-*)",
-                "model_not_found",
-            ),
-            &request_id,
-        );
+        return attach_request_id(error_response(status, message, error_type), &request_id);
     }
     let sticky = match surface {
         Surface::Anthropic => crate::claude::sticky_key(&client_headers, &body),
@@ -1866,5 +1974,157 @@ mod tests {
             b"text/event-stream; charset=utf-8"
         ));
         assert!(!usage_is_stream(&json!({}), b"application/json"));
+    }
+
+    fn routing_state() -> Arc<AppState> {
+        let state = pacing_state();
+        let surfaces = std::collections::HashMap::from([
+            (BackendId::Codex, vec![Surface::OpenAI]),
+            (BackendId::Copilot, vec![Surface::OpenAI]),
+            (BackendId::OpenCode, vec![Surface::OpenAI]),
+            (BackendId::Claude, vec![Surface::Anthropic]),
+            (BackendId::Antigravity, vec![Surface::Gemini]),
+        ]);
+        let mut pool = PoolCore::new(&state.store, surfaces);
+        pool.set_catalog(
+            BackendId::Codex,
+            vec!["gpt-6-astra".into(), "gpt-6.1-sol".into()],
+        );
+        pool.set_catalog(
+            BackendId::Copilot,
+            vec!["claude-copilot".into(), "shared-model".into()],
+        );
+        pool.set_catalog(BackendId::OpenCode, vec!["glm-5.3-flash".into()]);
+        pool.set_catalog(
+            BackendId::Claude,
+            vec![
+                "claude-opus-5-5".into(),
+                "anthropic-alias".into(),
+                "shared-model".into(),
+            ],
+        );
+        pool.set_catalog(
+            BackendId::Antigravity,
+            vec!["gemini-4-neon-high".into(), "custom-neon".into()],
+        );
+        *state.pool.lock().unwrap() = pool;
+        state
+    }
+
+    #[test]
+    fn surface_guard_rejects_cross_surface_and_empty_models() {
+        let state = routing_state();
+        for model in [
+            "claude-fable-5-2",
+            "claude-opus-5-5",
+            "claude",
+            "anthropic/claude-fable-5-2",
+        ] {
+            let (status, message, err_type) =
+                surface_request_error(&state, Surface::OpenAI, "/responses", model)
+                    .expect("expected OpenAI surface to reject Claude model");
+            assert_eq!(status, StatusCode::NOT_FOUND, "{model}");
+            assert_eq!(err_type, "model_not_found", "{model}");
+            assert!(message.contains("/v1/messages"), "{model}: {message}");
+        }
+        for model in [
+            "gemini-4-neon-high",
+            "gemini-4-neon",
+            "gemini",
+            "google/gemini-4-neon-high",
+        ] {
+            let (status, message, err_type) =
+                surface_request_error(&state, Surface::OpenAI, "/chat/completions", model)
+                    .expect("expected OpenAI surface to reject Gemini model");
+            assert_eq!(status, StatusCode::NOT_FOUND, "{model}");
+            assert_eq!(err_type, "model_not_found", "{model}");
+            assert!(message.contains("/v1beta/models/"), "{model}: {message}");
+        }
+        for model in ["anthropic-alias", "custom-neon"] {
+            let (status, message, err_type) =
+                surface_request_error(&state, Surface::OpenAI, "/responses", model)
+                    .expect("expected OpenAI surface to reject catalog-only other-surface model");
+            assert_eq!(status, StatusCode::NOT_FOUND, "{model}");
+            assert_eq!(err_type, "model_not_found", "{model}");
+            assert!(
+                message.contains("not served on the OpenAI surface"),
+                "{model}: {message}"
+            );
+        }
+        for model in [
+            "gpt-6-astra",
+            "gpt-6.1-sol",
+            "gpt-6.2-unknown",
+            "glm-5.3-flash",
+            "o3",
+            "claude-copilot",
+            "shared-model",
+        ] {
+            assert!(
+                surface_request_error(&state, Surface::OpenAI, "/responses", model).is_none(),
+                "expected OpenAI surface to allow {model}"
+            );
+        }
+
+        for model in [
+            "gpt-6-astra",
+            "gemini-4-neon-high",
+            "custom-neon",
+            "glm-5.3-flash",
+        ] {
+            let (status, message, err_type) =
+                surface_request_error(&state, Surface::Anthropic, "/messages", model)
+                    .expect("expected Anthropic surface to reject non-Claude model");
+            assert_eq!(status, StatusCode::NOT_FOUND, "{model}");
+            assert_eq!(err_type, "model_not_found", "{model}");
+            assert!(message.contains("claude-*"), "{model}: {message}");
+        }
+        for model in ["claude", "claude-", "anthropic/claude-fable-5-2"] {
+            let (status, message, err_type) =
+                surface_request_error(&state, Surface::Anthropic, "/messages", model)
+                    .expect("expected Anthropic surface to reject malformed Claude model");
+            assert_eq!(status, StatusCode::NOT_FOUND, "{model}");
+            assert_eq!(err_type, "model_not_found", "{model}");
+            assert!(
+                message.contains("bare claude-* ids"),
+                "must not redirect malformed Claude id to OpenAI: {message}"
+            );
+        }
+        for model in ["claude-fable-5-2", "claude-opus-5-5"] {
+            assert!(
+                surface_request_error(&state, Surface::Anthropic, "/messages", model).is_none(),
+                "expected Anthropic surface to allow {model}"
+            );
+        }
+
+        for surface in [Surface::OpenAI, Surface::Anthropic] {
+            let (status, _, err_type) = surface_request_error(&state, surface, "/responses", "")
+                .expect("expected empty model rejection");
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(err_type, "invalid_request_error");
+        }
+
+        let (status, _, err_type) = surface_request_error(
+            &state,
+            Surface::Gemini,
+            "/v1beta/models/gemini-4-neon-high:countTokens",
+            "gemini-4-neon-high",
+        )
+        .unwrap();
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(err_type, "not_found");
+
+        let (status, _, err_type) = surface_request_error(
+            &state,
+            Surface::Gemini,
+            "/v1beta/models/gpt-6-astra:generateContent",
+            "gpt-6-astra",
+        )
+        .unwrap();
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(err_type, "model_not_found");
+
+        assert_eq!(bound_log_field("claude-fable-5-2", 128), "claude-fable-5-2");
+        assert_eq!(bound_log_field("aa\u{00e9}bb", 3), "aa");
     }
 }
