@@ -381,6 +381,7 @@ async fn control_plane_actions_and_other_models_never_reach_upstream() {
         ("gemini-4-neon-high:onboardUser", 404),
         ("gemini-4-neon-high:countTokens", 404),
         ("claude-opus-4-6:generateContent", 404),
+        ("gpt-6-astra:generateContent", 404),
     ] {
         let response = http
             .post(format!("{base}/v1beta/models/{path}"))

@@ -253,6 +253,14 @@ pub fn canonical_model(model: &str) -> String {
     crate::models::normalize_model_name(model)
 }
 
+/// @cc [owner:ghuntley,label:proxy] claude-models-only
+/// The Anthropic surface MUST serve only `claude-` models: any non-Claude model (such as a GPT
+/// or Gemini id) MUST be refused with 404 before selection, so the surface's fallback never
+/// sends it to a Claude Code account.
+pub fn model_allowed(model: &str) -> bool {
+    model.starts_with("claude-") && model.len() > "claude-".len()
+}
+
 /// One quota window as the account's own usage API reports it.
 #[derive(Clone, Debug, Default)]
 pub struct UsageWindow {
@@ -1893,6 +1901,20 @@ mod tests {
         );
         assert_eq!(canonical_model("  Claude-Sonnet-5-5 "), "claude-sonnet-5-5");
         assert_eq!(canonical_model("gpt-5.5"), "gpt-5.5");
+    }
+
+    #[test]
+    fn model_allowed_accepts_only_claude_models() {
+        assert!(model_allowed("claude-fable-5-2"));
+        assert!(model_allowed("claude-opus-5-5"));
+        assert!(model_allowed("claude-haiku-4-5-20251001"));
+        assert!(!model_allowed(""));
+        assert!(!model_allowed("claude"));
+        assert!(!model_allowed("claude-"));
+        assert!(!model_allowed("gpt-6-astra"));
+        assert!(!model_allowed("gemini-4-neon-high"));
+        assert!(!model_allowed("glm-5.3-flash"));
+        assert!(!model_allowed("anthropic/claude-fable-5-2"));
     }
 
     #[test]

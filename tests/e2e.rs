@@ -31,6 +31,8 @@ struct MockState {
     refresh_requests: Vec<serde_json::Value>,
     /// `(x-opencode-session, user-agent)` of every request carrying an OpenCode key.
     opencode_requests: Vec<(Option<String>, Option<String>)>,
+    /// `(bearer, path, model)` of every inference request that reached the mock upstream.
+    requests: Vec<(String, String, String)>,
 }
 
 /// The mock Claude OAuth token endpoint. The refresh token's prefix picks the issuer's answer:
@@ -118,6 +120,21 @@ async fn mock_responses(
             .body(Body::from(r#"{"object":"list","data":[]}"#))
             .unwrap();
     }
+
+    let requested_model = serde_json::from_str::<serde_json::Value>(&body)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("model")
+                .and_then(|m| m.as_str())
+                .map(str::to_string)
+        })
+        .unwrap_or_default();
+    state.lock().unwrap().requests.push((
+        bearer.clone(),
+        uri.path().to_string(),
+        requested_model.clone(),
+    ));
     if bearer.starts_with("oc-") {
         let header = |name: &str| {
             headers
@@ -196,15 +213,6 @@ async fn mock_responses(
 
     // A model-scoped refusal applies to one model only, the way Anthropic's weekly
     // other-models window does.
-    let requested_model = serde_json::from_str::<serde_json::Value>(&body)
-        .ok()
-        .and_then(|value| {
-            value
-                .get("model")
-                .and_then(|m| m.as_str())
-                .map(str::to_string)
-        })
-        .unwrap_or_default();
     let model_scoped_refusal = bearer.starts_with("claude-model-quota-")
         && uri.path().ends_with("/messages")
         && requested_model == "claude-opus-5-5";
@@ -533,6 +541,14 @@ async fn spawn_app(
     store: Arc<Store>,
     cooldown_ms: i64,
 ) -> (String, Arc<Mutex<VecDeque<RequestLogEntry>>>) {
+    let (base, logs, _) = spawn_app_with_state(store, cooldown_ms).await;
+    (base, logs)
+}
+
+async fn spawn_app_with_state(
+    store: Arc<Store>,
+    cooldown_ms: i64,
+) -> (String, Arc<Mutex<VecDeque<RequestLogEntry>>>, Arc<AppState>) {
     let client = reqwest::Client::new();
     let tokens = Arc::new(TokenManager::new(store.clone(), client.clone()));
     let mut backends: BackendMap = std::collections::HashMap::new();
@@ -638,12 +654,12 @@ async fn spawn_app(
         .layer(axum::middleware::from_fn(
             underclass::correlation::middleware,
         ))
-        .with_state(state);
+        .with_state(state.clone());
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    (format!("http://{addr}"), logs)
+    (format!("http://{addr}"), logs, state)
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1930,4 +1946,393 @@ async fn e2e_opencode_key_add_keeps_disables_cools_spent_keys_and_refuses_duplic
     assert_eq!(duplicate.status(), 409);
     let body = duplicate.text().await.unwrap();
     assert!(!body.contains("oc-key-spent"), "the key is never echoed");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn e2e_surface_model_guards_reject_cross_surface_models_without_cooling() {
+    let mock = mock_upstream();
+    let store = Arc::new(Store::in_memory().unwrap());
+    store.set_catalog(
+        BackendId::Codex,
+        &[model("gpt-6-astra"), model("gpt-6.1-sol"), model("gpt-5.5")],
+    );
+    store.set_catalog(BackendId::Copilot, &[model("claude-copilot")]);
+    store.set_catalog(BackendId::Claude, &[model("claude-opus-5-5")]);
+    store.set_catalog(BackendId::OpenCode, &[model("glm-oc")]);
+    store.upsert_account(&codex_account("codex-guard", "tok-guard-codex"));
+    store.upsert_account(&copilot_account("cop-guard", "tok-guard-copilot"));
+    let mut claude = account("claude-guard", BackendId::Claude, "tok-guard-claude");
+    claude.refresh_token = Some("refresh-guard-claude".into());
+    store.upsert_account(&claude);
+    let mut oc = account("oc-guard", BackendId::OpenCode, "unused");
+    oc.refresh_token = Some("oc-guard-key".into());
+    store.upsert_account(&oc);
+
+    let (base, _logs, state) = spawn_app_with_state(store.clone(), 60_000).await;
+    let http = reqwest::Client::new();
+
+    let count_calls = |bearer: &str| {
+        mock.lock()
+            .unwrap()
+            .requests
+            .iter()
+            .filter(|(b, _, _)| b == bearer)
+            .count()
+    };
+    let codex_before = count_calls("tok-guard-codex");
+    let copilot_before = count_calls("tok-guard-copilot");
+    let claude_before = count_calls("tok-guard-claude");
+    let oc_before = count_calls("oc-guard-key");
+
+    // Claude model on OpenAI surface (/v1/responses and /v1/chat/completions) -> 404 model_not_found
+    for (route, payload) in [
+        (
+            "/v1/responses",
+            serde_json::json!({"model": "claude-fable-5-2", "input": "hi", "prompt_cache_key": "guard-sess"}),
+        ),
+        (
+            "/v1/responses",
+            serde_json::json!({"model": "  Claude-Fable-5-2(high)  ", "input": "hi"}),
+        ),
+        (
+            "/v1/responses",
+            serde_json::json!({"model": "anthropic/claude-fable-5-2", "input": "hi"}),
+        ),
+        (
+            "/v1/chat/completions",
+            serde_json::json!({"model": "claude-fable-5-2", "messages": [{"role": "user", "content": "hi"}]}),
+        ),
+    ] {
+        let req_id = uuid::Uuid::new_v4().to_string();
+        let resp = http
+            .post(format!("{base}{route}"))
+            .header("Authorization", "Bearer test-key")
+            .header("x-request-id", &req_id)
+            .json(&payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 404, "{route} {payload}");
+        assert_eq!(resp.headers()["x-request-id"], req_id);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["error"]["type"], "model_not_found", "{body}");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("/v1/messages"),
+            "{body}"
+        );
+    }
+
+    // Gemini model on OpenAI surface (/v1/responses and /v1/chat/completions) -> 404 model_not_found
+    for (route, payload) in [
+        (
+            "/v1/responses",
+            serde_json::json!({"model": "gemini-4-neon-high", "input": "hi"}),
+        ),
+        (
+            "/v1/chat/completions",
+            serde_json::json!({"model": "gemini-4-neon-high", "messages": [{"role": "user", "content": "hi"}]}),
+        ),
+    ] {
+        let req_id = uuid::Uuid::new_v4().to_string();
+        let resp = http
+            .post(format!("{base}{route}"))
+            .header("Authorization", "Bearer test-key")
+            .header("x-request-id", &req_id)
+            .json(&payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 404, "{route}");
+        assert_eq!(resp.headers()["x-request-id"], req_id);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["error"]["type"], "model_not_found", "{body}");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("/v1beta/models/"),
+            "{body}"
+        );
+    }
+
+    // Non-Claude models on Anthropic surface (/v1/messages, /messages, /v1/messages/count_tokens,
+    // /messages/count_tokens) -> 404 model_not_found
+    for (route, requested_model) in [
+        ("/v1/messages", "gpt-6-astra"),
+        ("/messages", "gpt-6-astra"),
+        ("/v1/messages/count_tokens", "gpt-6-astra"),
+        ("/messages/count_tokens", "gpt-6-astra"),
+        ("/v1/messages", "gemini-4-neon-high"),
+        ("/v1/messages", "anthropic/claude-fable-5-2"),
+    ] {
+        let req_id = uuid::Uuid::new_v4().to_string();
+        let resp = http
+            .post(format!("{base}{route}"))
+            .header("Authorization", "Bearer test-key")
+            .header("x-request-id", &req_id)
+            .header("x-app", "cli")
+            .header("user-agent", "claude-cli/2.1.304 (external, sdk-cli)")
+            .header("anthropic-beta", "oauth-2025-04-20,claude-code-20250219")
+            .json(&serde_json::json!({
+                "model": requested_model,
+                "max_tokens": 16,
+                "system": [{"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.304.c61;"}],
+                "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 404, "{route} {requested_model}");
+        assert_eq!(resp.headers()["x-request-id"], req_id);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["error"]["type"], "model_not_found", "{body}");
+        if requested_model == "anthropic/claude-fable-5-2" {
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("bare claude-* ids"),
+                "{body}"
+            );
+        }
+    }
+
+    // Unadmitted Anthropic client still gets 403 client_not_allowed before model validation (404/400).
+    for model_field in [serde_json::json!("gpt-6-astra"), serde_json::json!("")] {
+        let req_id = uuid::Uuid::new_v4().to_string();
+        let resp = http
+            .post(format!("{base}/v1/messages"))
+            .header("Authorization", "Bearer test-key")
+            .header("x-request-id", &req_id)
+            .json(&serde_json::json!({
+                "model": model_field,
+                "max_tokens": 16,
+                "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 403, "{model_field}");
+        assert_eq!(resp.headers()["x-request-id"], req_id);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["error"]["type"], "client_not_allowed", "{body}");
+    }
+
+    // Missing, null, numeric, empty, and whitespace-only models -> 400 invalid_request_error on both surfaces.
+    for (label, model_patch) in [
+        ("missing", None),
+        ("null", Some(serde_json::Value::Null)),
+        ("numeric", Some(serde_json::json!(123))),
+        ("empty", Some(serde_json::json!(""))),
+        ("whitespace", Some(serde_json::json!("   "))),
+    ] {
+        let mut openai_payload = serde_json::json!({"input": "hi"});
+        let mut anthropic_payload = serde_json::json!({
+            "max_tokens": 16,
+            "system": [{"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.304.c61;"}],
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        if let Some(value) = model_patch {
+            openai_payload["model"] = value.clone();
+            anthropic_payload["model"] = value;
+        }
+
+        let req_id = uuid::Uuid::new_v4().to_string();
+        let openai_resp = http
+            .post(format!("{base}/v1/responses"))
+            .header("Authorization", "Bearer test-key")
+            .header("x-request-id", &req_id)
+            .json(&openai_payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(openai_resp.status(), 400, "openai {label}");
+        assert_eq!(openai_resp.headers()["x-request-id"], req_id);
+        let openai_body: serde_json::Value = openai_resp.json().await.unwrap();
+        assert_eq!(
+            openai_body["error"]["type"], "invalid_request_error",
+            "{openai_body}"
+        );
+
+        let req_id = uuid::Uuid::new_v4().to_string();
+        let anthropic_resp = http
+            .post(format!("{base}/v1/messages"))
+            .header("Authorization", "Bearer test-key")
+            .header("x-request-id", &req_id)
+            .header("x-app", "cli")
+            .header("user-agent", "claude-cli/2.1.304 (external, sdk-cli)")
+            .header("anthropic-beta", "oauth-2025-04-20,claude-code-20250219")
+            .json(&anthropic_payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(anthropic_resp.status(), 400, "anthropic {label}");
+        assert_eq!(anthropic_resp.headers()["x-request-id"], req_id);
+        let anthropic_body: serde_json::Value = anthropic_resp.json().await.unwrap();
+        assert_eq!(
+            anthropic_body["error"]["type"], "invalid_request_error",
+            "{anthropic_body}"
+        );
+    }
+
+    // Zero upstream calls, zero model_cooling, zero account status changes, zero usage rows.
+    assert_eq!(count_calls("tok-guard-codex"), codex_before);
+    assert_eq!(count_calls("tok-guard-copilot"), copilot_before);
+    assert_eq!(count_calls("tok-guard-claude"), claude_before);
+    assert_eq!(count_calls("oc-guard-key"), oc_before);
+    assert!(store.usage_records(&Default::default()).unwrap().is_empty());
+    {
+        let pool = state.pool.lock().unwrap();
+        assert_eq!(
+            pool.model_cooling_until("codex-guard", "claude-fable-5-2"),
+            None
+        );
+        assert_eq!(
+            pool.model_cooling_until("codex-guard", "gemini-4-neon-high"),
+            None
+        );
+        assert_eq!(
+            pool.model_cooling_until("claude-guard", "gpt-6-astra"),
+            None
+        );
+        assert!(pool.bindings().is_empty());
+    }
+    assert_eq!(
+        store.get_account("codex-guard").unwrap().status,
+        AccountStatus::Healthy
+    );
+    assert_eq!(
+        store.get_account("claude-guard").unwrap().status,
+        AccountStatus::Healthy
+    );
+
+    // Even when every Codex account is cooling, claude-fable-5-2 still returns 404 (not 429)
+    // and leaves the cooling account untouched.
+    let cooling_deadline = now_ms() + 60_000;
+    {
+        let mut pool = state.pool.lock().unwrap();
+        pool.set_status("codex-guard", AccountStatus::Cooling, cooling_deadline);
+    }
+    let req_id = uuid::Uuid::new_v4().to_string();
+    let saturated_check = http
+        .post(format!("{base}/v1/responses"))
+        .header("Authorization", "Bearer test-key")
+        .header("x-request-id", &req_id)
+        .json(&serde_json::json!({"model": "claude-fable-5-2", "input": "hi"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(saturated_check.status(), 404);
+    assert_eq!(saturated_check.headers()["x-request-id"], req_id);
+    let saturated_body: serde_json::Value = saturated_check.json().await.unwrap();
+    assert_eq!(saturated_body["error"]["type"], "model_not_found");
+    assert_eq!(count_calls("tok-guard-codex"), codex_before);
+    {
+        let mut pool = state.pool.lock().unwrap();
+        let codex = pool.account("codex-guard").unwrap();
+        assert_eq!(codex.status, AccountStatus::Cooling);
+        assert_eq!(codex.reset_at, cooling_deadline);
+        pool.set_status("codex-guard", AccountStatus::Healthy, 0);
+    }
+
+    // Legitimate models on each surface still work normally (including Copilot-cataloged Claude id
+    // and Anthropic whitespace + thinking suffix normalization).
+    let openai_resp = http
+        .post(format!("{base}/v1/responses"))
+        .header("Authorization", "Bearer test-key")
+        .json(&serde_json::json!({"model": "gpt-6.1-sol", "input": "hi"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(openai_resp.status(), 200);
+    assert!(
+        openai_resp
+            .text()
+            .await
+            .unwrap()
+            .contains("tok-guard-codex")
+    );
+
+    let passthrough_resp = http
+        .post(format!("{base}/v1/responses"))
+        .header("Authorization", "Bearer test-key")
+        .json(&serde_json::json!({"model": "gpt-6.2-unknown", "input": "hi"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(passthrough_resp.status(), 200);
+    assert!(
+        passthrough_resp
+            .text()
+            .await
+            .unwrap()
+            .contains("tok-guard-codex")
+    );
+
+    let copilot_resp = http
+        .post(format!("{base}/v1/chat/completions"))
+        .header("Authorization", "Bearer test-key")
+        .json(&serde_json::json!({"model": "claude-copilot", "messages": [{"role": "user", "content": "hi"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(copilot_resp.status(), 200);
+    assert!(
+        copilot_resp
+            .text()
+            .await
+            .unwrap()
+            .contains("tok-guard-copilot")
+    );
+
+    let opencode_resp = http
+        .post(format!("{base}/v1/chat/completions"))
+        .header("Authorization", "Bearer test-key")
+        .json(&serde_json::json!({"model": "glm-oc", "messages": [{"role": "user", "content": "hi"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(opencode_resp.status(), 200);
+    assert_eq!(count_calls("oc-guard-key"), oc_before + 1);
+
+    let anthropic_resp = http
+        .post(format!("{base}/v1/messages"))
+        .header("Authorization", "Bearer test-key")
+        .header("x-app", "cli")
+        .header("user-agent", "claude-cli/2.1.304 (external, sdk-cli)")
+        .header("anthropic-beta", "oauth-2025-04-20,claude-code-20250219")
+        .json(&serde_json::json!({
+            "model": "  Claude-Fable-5-2(high)  ",
+            "max_tokens": 16,
+            "system": [{"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.304.c61;"}],
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(anthropic_resp.status(), 200);
+    let anthropic_body: serde_json::Value = anthropic_resp.json().await.unwrap();
+    assert_eq!(anthropic_body["account"], "tok-guard-claude");
+
+    // /v1/models continues to serve the union catalog across backends.
+    let models_resp = http
+        .get(format!("{base}/v1/models"))
+        .header("Authorization", "Bearer test-key")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(models_resp.status(), 200);
+    let models_body: serde_json::Value = models_resp.json().await.unwrap();
+    let ids: Vec<&str> = models_body["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_str().unwrap())
+        .collect();
+    assert!(ids.contains(&"gpt-6.1-sol"));
+    assert!(ids.contains(&"claude-opus-5-5"));
+    assert!(ids.contains(&"glm-oc"));
 }
