@@ -184,3 +184,58 @@ test('Antigravity quota collapses to one line when every model shares it', () =>
     'gemini-4-neon: 40% left, renews in 3h 0m\ngemini-4-hydrogen: 100% left, renews in 3h 0m');
   assert.equal(context.formatModelQuota({ backend: 'codex' }, now), '');
 });
+
+test('Play and pause buttons open a confirmation modal before changing account status', async () => {
+  const dialogHtml = html.match(/<dialog id="confirmDialog">([\s\S]*?)<\/dialog>/)[1];
+  assert.match(dialogHtml, /id="confirmTitle"/);
+  assert.match(dialogHtml, /id="confirmBody"/);
+  assert.match(dialogHtml, /id="confirmOk"[^>]*onclick="submitConfirm\(\)"/);
+  assert.match(dialogHtml, /onclick="closeConfirm\(\)">Cancel</);
+
+  const pauseCopy = context.acctConfirmCopy({ label: 'a@x', backend: 'codex' }, 'disable');
+  assert.equal(pauseCopy.title, 'Pause account');
+  assert.match(pauseCopy.body, /a@x \(Codex\)/);
+  assert.equal(pauseCopy.okLabel, 'Pause');
+
+  const playCopy = context.acctConfirmCopy({ label: 'a@x', backend: 'claude' }, 'enable');
+  assert.equal(playCopy.title, 'Enable account');
+  assert.match(playCopy.body, /a@x \(Claude\)/);
+  assert.equal(playCopy.okLabel, 'Enable');
+
+  const els = new Map();
+  let shown = 0;
+  let closed = 0;
+  const origGet = context.document.getElementById;
+  const origFetch = context.fetch;
+  const calls = [];
+  context.document.getElementById = (id) => {
+    if (!els.has(id)) {
+      els.set(id, { textContent: '', showModal() { shown += 1; }, close() { closed += 1; }, addEventListener() {}, classList: { add() {}, remove() {} } });
+    }
+    return els.get(id);
+  };
+  context.fetch = async (path, opts) => {
+    calls.push({ path, method: opts && opts.method });
+    return { status: 200, json: async () => ({ accounts: [], requests: [], catalog: {} }) };
+  };
+  try {
+    context.acct('acc-1', 'disable');
+    assert.equal(shown, 1);
+    assert.equal(calls.length, 0);
+    assert.equal(els.get('confirmTitle').textContent, 'Pause account');
+    context.closeConfirm();
+    assert.equal(closed, 1);
+    await context.submitConfirm();
+    assert.equal(calls.length, 0);
+
+    context.acct('acc-1', 'enable');
+    assert.equal(shown, 2);
+    assert.equal(els.get('confirmTitle').textContent, 'Enable account');
+    await context.submitConfirm();
+    assert.equal(calls[0].path, '/admin/api/accounts/acc-1/enable');
+    assert.equal(calls[0].method, 'POST');
+  } finally {
+    context.document.getElementById = origGet;
+    context.fetch = origFetch;
+  }
+});
