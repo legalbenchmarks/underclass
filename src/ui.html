@@ -261,9 +261,20 @@
   </div>
 </dialog>
 
+<dialog id="confirmDialog">
+  <h2 id="confirmTitle" style="margin-top:0"></h2>
+  <p id="confirmBody" class="muted"></p>
+  <div class="row" style="margin-top:16px">
+    <button id="confirmOk" class="primary" onclick="submitConfirm()">Confirm</button>
+    <button onclick="closeConfirm()">Cancel</button>
+  </div>
+</dialog>
+
 <script>
 let flowTimer = null;
 let currentFlowId = null;
+let accountsById = new Map();
+let pendingAction = null;
 let usageOffset = 0;
 let usageGroupOffset = 0;
 let usageLoaded = false;
@@ -488,6 +499,7 @@ async function loadState() {
     const accountsFocused = document.getElementById('accounts').contains(document.activeElement);
     if (!accountsFocused) tbody.innerHTML = '';
     data.accounts.sort(accountOrder);
+    accountsById = new Map(data.accounts.map(a => [a.id, a]));
     document.getElementById('copilotRefresh').hidden = !data.accounts.some(a => a.backend === 'copilot');
     for (const a of (accountsFocused ? [] : data.accounts)) {
       const tr = document.createElement('tr');
@@ -839,8 +851,46 @@ function closeFlow() {
   loadState();
 }
 
-async function acct(id, action) {
-  await api('/admin/api/accounts/' + id + '/' + action, { method: 'POST' });
+function acctConfirmCopy(account, action) {
+  const backendName = account && account.backend
+    ? (BACKEND_NAMES[account.backend] || account.backend)
+    : '';
+  const who = account
+    ? (backendName ? `${account.label} (${backendName})` : account.label)
+    : 'this account';
+  if (action === 'disable') {
+    return {
+      title: 'Pause account',
+      body: `Pause (disable) ${who}? It will stop serving new requests until enabled again.`,
+      okLabel: 'Pause',
+    };
+  }
+  return {
+    title: 'Enable account',
+    body: `Enable ${who}? It will resume serving requests in the pool.`,
+    okLabel: 'Enable',
+  };
+}
+
+function acct(id, action) {
+  const copy = acctConfirmCopy(accountsById.get(id), action);
+  pendingAction = { id, action };
+  document.getElementById('confirmTitle').textContent = copy.title;
+  document.getElementById('confirmBody').textContent = copy.body;
+  document.getElementById('confirmOk').textContent = copy.okLabel;
+  document.getElementById('confirmDialog').showModal();
+}
+
+function closeConfirm() {
+  pendingAction = null;
+  document.getElementById('confirmDialog').close();
+}
+
+async function submitConfirm() {
+  const act = pendingAction;
+  closeConfirm();
+  if (!act) return;
+  await api('/admin/api/accounts/' + act.id + '/' + act.action, { method: 'POST' });
   loadState();
 }
 async function relogin(id, backend) {
@@ -902,6 +952,9 @@ function copySnippet() {
 // However the dialog closes (Esc included), never leave a typed key in the form.
 document.getElementById('flowDialog').addEventListener('close', () => {
   document.getElementById('flowKey').value = '';
+});
+document.getElementById('confirmDialog').addEventListener('close', () => {
+  pendingAction = null;
 });
 
 // One floating tooltip for every [data-tip] element: shows at once on hover, and is never
