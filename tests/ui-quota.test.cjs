@@ -107,6 +107,7 @@ test('Accounts sort by backend, then label regardless of case', () => {
 
 test('Plans show their current name with the list price on hover', () => {
   assert.match(context.formatPlan({ backend: 'claude', plan: 'ultra' }), /data-tip="Ultra: \$200 \/ month[^"]*">Ultra</);
+  assert.match(context.formatPlan({ backend: 'codex', plan: 'prolite' }), /data-tip="Pro Lite: \$100 \/ month">Pro Lite</);
   assert.match(context.formatPlan({ backend: 'codex', plan: 'promax' }), />Pro \(Max\)</);
   assert.equal(context.formatPlan({ backend: 'copilot', plan: 'individual' }), 'individual');
   assert.equal(context.formatPlan({ backend: 'claude' }), '—');
